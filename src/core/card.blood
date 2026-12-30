@@ -1,0 +1,302 @@
+namespace cards.core
+
+/// Error returned when a raw byte does not correspond to a valid suit (0..3).
+@derive(Copy, Eq, Show)
+pub struct InvalidSuit {
+    pub raw: u8
+}
+
+/// Error returned when a raw byte does not correspond to a valid rank (0..12).
+@derive(Copy, Eq, Show)
+pub struct InvalidRank {
+    pub raw: u8
+}
+
+/// Error returned when a raw byte does not correspond to a valid card index (0..51).
+@derive(Copy, Eq, Show)
+pub struct InvalidCard {
+    pub raw: u8
+}
+
+/// Error returned when parsing an ASCII card string fails.
+@derive(Copy, Eq, Show)
+pub struct ParseCardError {}
+
+/// One of the four standard playing card suits.
+@repr(u8)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Suit {
+    Clubs
+    Diamonds
+    Hearts
+    Spades
+}
+
+/// All four suits in ascending canonical order.
+pub const ALL_SUITS: [Suit; 4] = [.Clubs, .Diamonds, .Hearts, .Spades]
+
+/// Converts a 0..3 index into a Suit.
+pub fn Suit.from_u8(v: u8) -> Suit fails { InvalidSuit } {
+    match v {
+        0 => .Clubs
+        1 => .Diamonds
+        2 => .Hearts
+        3 => .Spades
+        _ => fail InvalidSuit { raw: v }
+    }
+}
+
+/// Returns the 0..3 index of a Suit.
+pub fn Suit.to_u8(s: Suit) -> u8 {
+    match s {
+        .Clubs => 0
+        .Diamonds => 1
+        .Hearts => 2
+        .Spades => 3
+    }
+}
+
+/// Returns the 0..3 index of a Suit as u64 for array indexing.
+pub fn Suit.index(s: Suit) -> u64 {
+    s.to_u8().to_u64()
+}
+
+/// Returns the single-character ASCII suit code ('C', 'D', 'H', 'S').
+pub fn Suit.code(s: Suit) -> u8 {
+    match s {
+        .Clubs => 'C'
+        .Diamonds => 'D'
+        .Hearts => 'H'
+        .Spades => 'S'
+    }
+}
+
+/// Parses a single ASCII suit character (case-insensitive).
+pub fn Suit.from_char(c: u8) -> Suit fails { InvalidSuit } {
+    match c {
+        'C' | 'c' => .Clubs
+        'D' | 'd' => .Diamonds
+        'H' | 'h' => .Hearts
+        'S' | 's' => .Spades
+        _ => fail InvalidSuit { raw: c }
+    }
+}
+
+/// One of the thirteen standard playing card ranks (Two < ... < Ace).
+@repr(u8)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Rank {
+    Two
+    Three
+    Four
+    Five
+    Six
+    Seven
+    Eight
+    Nine
+    Ten
+    Jack
+    Queen
+    King
+    Ace
+}
+
+/// All thirteen ranks in ascending order (Two through Ace).
+pub const ALL_RANKS: [Rank; 13] = [
+    .Two, .Three, .Four, .Five, .Six, .Seven, .Eight,
+    .Nine, .Ten, .Jack, .Queen, .King, .Ace,
+]
+
+/// Converts a 0..12 index into a Rank.
+pub fn Rank.from_u8(v: u8) -> Rank fails { InvalidRank } {
+    match v {
+        0 => .Two
+        1 => .Three
+        2 => .Four
+        3 => .Five
+        4 => .Six
+        5 => .Seven
+        6 => .Eight
+        7 => .Nine
+        8 => .Ten
+        9 => .Jack
+        10 => .Queen
+        11 => .King
+        12 => .Ace
+        _ => fail InvalidRank { raw: v }
+    }
+}
+
+/// Returns the 0..12 index of a Rank.
+pub fn Rank.to_u8(r: Rank) -> u8 {
+    match r {
+        .Two => 0
+        .Three => 1
+        .Four => 2
+        .Five => 3
+        .Six => 4
+        .Seven => 5
+        .Eight => 6
+        .Nine => 7
+        .Ten => 8
+        .Jack => 9
+        .Queen => 10
+        .King => 11
+        .Ace => 12
+    }
+}
+
+/// Returns the 0..12 index of a Rank as u64.
+pub fn Rank.index(r: Rank) -> u64 {
+    r.to_u8().to_u64()
+}
+
+/// Returns the single-character ASCII rank code ('2'..'9', 'T', 'J', 'Q', 'K', 'A').
+pub fn Rank.code(r: Rank) -> u8 {
+    match r {
+        .Two => '2'
+        .Three => '3'
+        .Four => '4'
+        .Five => '5'
+        .Six => '6'
+        .Seven => '7'
+        .Eight => '8'
+        .Nine => '9'
+        .Ten => 'T'
+        .Jack => 'J'
+        .Queen => 'Q'
+        .King => 'K'
+        .Ace => 'A'
+    }
+}
+
+/// Parses a single ASCII rank character (case-insensitive; 'T' for Ten).
+pub fn Rank.from_char(c: u8) -> Rank fails { InvalidRank } {
+    match c {
+        '2' => .Two
+        '3' => .Three
+        '4' => .Four
+        '5' => .Five
+        '6' => .Six
+        '7' => .Seven
+        '8' => .Eight
+        '9' => .Nine
+        'T' | 't' => .Ten
+        'J' | 'j' => .Jack
+        'Q' | 'q' => .Queen
+        'K' | 'k' => .King
+        'A' | 'a' => .Ace
+        _ => fail InvalidRank { raw: c }
+    }
+}
+
+/// A single playing card from a standard 52-card deck.
+///
+/// Encoded as `id = suit * 13 + rank` in `0..51`:
+/// - Clubs:    0..12  (2C..AC)
+/// - Diamonds: 13..25 (2D..AD)
+/// - Hearts:   26..38 (2H..AH)
+/// - Spades:   39..51 (2S..AS)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Card {
+    priv id: u8
+}
+
+/// Number of cards in a standard deck.
+pub const DECK_SIZE: u64 = 52
+
+/// Well-known card constants.
+pub const TWO_OF_CLUBS: Card = Card { id: 0 }
+pub const JACK_OF_DIAMONDS: Card = Card { id: 22 }
+pub const QUEEN_OF_SPADES: Card = Card { id: 49 }
+
+priv const CARD_NAMES: [str; 52] = [
+    "2C", "3C", "4C", "5C", "6C", "7C", "8C", "9C", "TC", "JC", "QC", "KC", "AC",
+    "2D", "3D", "4D", "5D", "6D", "7D", "8D", "9D", "TD", "JD", "QD", "KD", "AD",
+    "2H", "3H", "4H", "5H", "6H", "7H", "8H", "9H", "TH", "JH", "QH", "KH", "AH",
+    "2S", "3S", "4S", "5S", "6S", "7S", "8S", "9S", "TS", "JS", "QS", "KS", "AS",
+]
+
+/// Constructs a Card from a Suit and Rank.
+pub fn Card.new(suit: Suit, rank: Rank) -> Card {
+    Card { id: suit.to_u8() * 13 + rank.to_u8() }
+}
+
+/// Constructs a Card from a raw 0..51 index.
+pub fn Card.from_index(idx: u8) -> Card fails { InvalidCard } {
+    if idx >= 52 {
+        fail InvalidCard { raw: idx }
+    }
+    Card { id: idx }
+}
+
+/// Constructs a Card from a 0..51 index without returning a failure.
+pub fn Card.from_index_unchecked(idx: u8) -> Card requires idx < 52 {
+    Card { id: idx }
+}
+
+/// Returns the 0..51 index of the card.
+pub fn Card.index(c: Card) -> u8 {
+    c.id
+}
+
+/// Returns the 0..51 index of the card as u64.
+pub fn Card.index_u64(c: Card) -> u64 {
+    c.id.to_u64()
+}
+
+/// Returns the single-bit u64 mask (`1 << index`) for this card.
+pub fn Card.bit(c: Card) -> u64 {
+    1u64 << c.id.to_u64()
+}
+
+/// Returns the card's suit.
+pub fn Card.suit(c: Card) -> Suit {
+    let s: u8 = c.id / 13
+    match s {
+        0 => .Clubs
+        1 => .Diamonds
+        2 => .Hearts
+        _ => .Spades
+    }
+}
+
+/// Returns the card's rank.
+pub fn Card.rank(c: Card) -> Rank {
+    let r: u8 = c.id % 13
+    match r {
+        0 => .Two
+        1 => .Three
+        2 => .Four
+        3 => .Five
+        4 => .Six
+        5 => .Seven
+        6 => .Eight
+        7 => .Nine
+        8 => .Ten
+        9 => .Jack
+        10 => .Queen
+        11 => .King
+        _ => .Ace
+    }
+}
+
+/// Returns the compact 2-character ASCII name (e.g. "2C", "TD", "QH", "AS").
+pub fn Card.to_str(c: Card) -> str {
+    CARD_NAMES[c.id.to_u64()]
+}
+
+/// Parses a 2-character ("2C", "TD", "qh", "AS") or 3-character ("10D") card string.
+pub fn Card.parse(s: str) -> Card fails { ParseCardError } {
+    let n: u64 = s.len()
+    if n == 2 {
+        let r = Rank.from_char(s.byte(0)) catch { InvalidRank { .. } => fail ParseCardError {} }
+        let su = Suit.from_char(s.byte(1)) catch { InvalidSuit { .. } => fail ParseCardError {} }
+        return Card.new(su, r)
+    }
+    if n == 3 && s.byte(0) == '1' && s.byte(1) == '0' {
+        let su = Suit.from_char(s.byte(2)) catch { InvalidSuit { .. } => fail ParseCardError {} }
+        return Card.new(su, .Ten)
+    }
+    fail ParseCardError {}
+}

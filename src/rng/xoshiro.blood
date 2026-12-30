@@ -1,0 +1,219 @@
+namespace cards.rng
+
+/// SplitMix64 mixing function for expanding seeds into high-quality 64-bit words.
+@overflow(wrap)
+pub fn splitmix64_mix(x: u64) -> u64 {
+    let z: u64 = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let z2: u64 = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z2 ^ (z2 >> 31)
+}
+
+/// 64-bit SplitMix64 generator used for seeding and stream derivation.
+@derive(Copy, Eq)
+pub struct SplitMix64 {
+    priv state: u64
+}
+
+/// Creates a SplitMix64 generator from a 64-bit seed.
+pub fn SplitMix64.from_seed(seed: u64) -> SplitMix64 {
+    SplitMix64 { state: seed }
+}
+
+/// Advances the SplitMix64 state and returns the next 64-bit word.
+@overflow(wrap)
+pub fn SplitMix64.next_u64(mut s: SplitMix64) -> u64 {
+    s.state += 0x9e37_79b9_7f4a_7c15
+    splitmix64_mix(s.state)
+}
+
+priv const JUMP_POLY: [u64; 4] = [
+    0x180e_c6d3_3cfd_0aba,
+    0xd5a6_1266_f0c9_392c,
+    0xa958_2618_e03f_c9aa,
+    0x39ab_dc45_29b1_661c,
+]
+
+priv const LONG_JUMP_POLY: [u64; 4] = [
+    0x76e1_5d3e_fefd_cbbf,
+    0xc500_4e44_1c52_2fb3,
+    0x7771_0069_854e_e241,
+    0x3910_9bb0_2acb_e635,
+]
+
+/// Fast, jumpable 256-bit PRNG (Xoshiro256++) with period 2^256 - 1.
+///
+/// A 64-bit PRNG can reach at most 2^64 states, which is less than 3.5e-10 of
+/// the 5.36e28 distinct 4x13 card deals. Xoshiro256++ provides 256 bits of state
+/// (covering all deals and even all 52! deck permutations) with zero heap allocation
+/// and O(1) non-overlapping jumpable streams for multithreaded Monte Carlo runs.
+@derive(Copy, Eq)
+pub struct Xoshiro256 {
+    priv s: [u64; 4]
+}
+
+/// Constructs a Xoshiro256++ generator from a 64-bit seed via SplitMix64.
+pub fn Xoshiro256.from_seed(seed: u64) -> Xoshiro256 {
+    let sm: SplitMix64 = SplitMix64.from_seed(seed)
+    let s0: u64 = sm.next_u64()
+    let s1: u64 = sm.next_u64()
+    let s2: u64 = sm.next_u64()
+    let s3: u64 = sm.next_u64()
+    Xoshiro256.from_state([s0, s1, s2, s3])
+}
+
+/// Constructs a Xoshiro256++ generator from a 128-bit seed.
+@overflow(wrap)
+pub fn Xoshiro256.from_seed_u128(seed: uint.U128) -> Xoshiro256 {
+    let lo: u64 = seed.low_u64()
+    let hi: u64 = seed.high_u64()
+    let sm_lo: SplitMix64 = SplitMix64.from_seed(lo ^ 0x243f_6a88_85a3_08d3)
+    let sm_hi: SplitMix64 = SplitMix64.from_seed(hi ^ 0x1319_8a2e_0370_7344)
+    let s0: u64 = sm_lo.next_u64() ^ sm_hi.next_u64()
+    let s1: u64 = sm_lo.next_u64() + sm_hi.next_u64()
+    let s2: u64 = sm_lo.next_u64() ^ sm_hi.next_u64().rotate_left(19)
+    let s3: u64 = sm_lo.next_u64() + sm_hi.next_u64().rotate_left(41)
+    Xoshiro256.from_state([s0, s1, s2, s3])
+}
+
+/// Constructs a Xoshiro256++ generator from explicit 256-bit state.
+///
+/// If all four words are zero (the degenerate cycle), falls back to a non-zero seed.
+pub fn Xoshiro256.from_state(s: [u64; 4]) -> Xoshiro256 {
+    if (s[0] | s[1] | s[2] | s[3]) == 0 {
+        return Xoshiro256.from_seed(0x9e37_79b9_7f4a_7c15)
+    }
+    Xoshiro256 { s }
+}
+
+/// Derives an independent deterministic worker/chunk stream from `(master_seed, stream_id)`.
+pub fn Xoshiro256.from_stream(master_seed: u64, stream_id: u64) -> Xoshiro256 {
+    Xoshiro256.from_seed_u128(uint.U128.from_halves(stream_id, master_seed))
+}
+
+/// Returns the internal 256-bit state words (for serialization or debugging).
+pub fn Xoshiro256.state(r: Xoshiro256) -> [u64; 4] {
+    r.s
+}
+
+/// Generates the next 64-bit pseudorandom value using Xoshiro256++.
+@overflow(wrap)
+pub fn Xoshiro256.next_u64(mut r: Xoshiro256) -> u64 {
+    let result: u64 = (r.s[0] + r.s[3]).rotate_left(23) + r.s[0]
+    let t: u64 = r.s[1] << 17
+
+    r.s[2] ^= r.s[0]
+    r.s[3] ^= r.s[1]
+    r.s[1] ^= r.s[2]
+    r.s[0] ^= r.s[3]
+    r.s[2] ^= t
+    r.s[3] = r.s[3].rotate_left(45)
+
+    result
+}
+
+/// Generates a uniform 128-bit unsigned integer from two 64-bit outputs.
+pub fn Xoshiro256.next_u128(mut r: Xoshiro256) -> uint.U128 {
+    let lo: u64 = r.next_u64()
+    let hi: u64 = r.next_u64()
+    uint.U128.from_halves(hi, lo)
+}
+
+/// Generates an unbiased uniform u64 in `0..bound` via bit-masked rejection sampling.
+///
+/// Uses zero division and has > 50% first-draw acceptance for every `bound`.
+pub fn Xoshiro256.below_u64(mut r: Xoshiro256, bound: u64) -> u64 requires bound > 0 {
+    if bound == 1 {
+        return 0
+    }
+    let bits: u64 = 64u64 - std.u64.leading_zeros(bound - 1)
+    let mask: u64 = if bits == 64 { ~0u64 } else { (1u64 << bits) - 1 }
+    loop () {
+        let v: u64 = r.next_u64() & mask
+        if v < bound {
+            break v
+        }
+        continue()
+    }
+}
+
+/// Generates an unbiased uniform U128 in `0..bound` via bit-masked rejection sampling.
+///
+/// Uses zero 128-bit division, introduces zero modulo bias, and achieves > 50%
+/// first-draw acceptance for every `bound` (67.7% for 4x13 deals).
+pub fn Xoshiro256.below_u128(mut r: Xoshiro256, bound: uint.U128) -> uint.U128 requires !bound.is_zero() {
+    if bound.is_one() {
+        return uint.U128.zero()
+    }
+    let bits: u64 = bound.bit_len()
+    if bits <= 64 {
+        return uint.U128.from_u64(r.below_u64(bound.low_u64()))
+    }
+    let hi_bits: u64 = bits - 64
+    let hi_mask: u64 = if hi_bits == 64 { ~0u64 } else { (1u64 << hi_bits) - 1 }
+    loop () {
+        let lo: u64 = r.next_u64()
+        let hi: u64 = r.next_u64() & hi_mask
+        let cand: uint.U128 = uint.U128.from_halves(hi, lo)
+        if cand.lt(bound) {
+            break cand
+        }
+        continue()
+    }
+}
+
+/// Advances the generator by 2^128 steps in O(1) time (up to 2^128 non-overlapping streams).
+@overflow(wrap)
+pub fn Xoshiro256.jump(mut r: Xoshiro256) {
+    let s0: u64 = 0
+    let s1: u64 = 0
+    let s2: u64 = 0
+    let s3: u64 = 0
+    for i in 0..4u64 {
+        let word: u64 = JUMP_POLY[i]
+        for b in 0..64u64 {
+            if (word & (1u64 << b)) != 0 {
+                s0 ^= r.s[0]
+                s1 ^= r.s[1]
+                s2 ^= r.s[2]
+                s3 ^= r.s[3]
+            }
+            let _ = r.next_u64()
+        }
+    }
+    r.s[0] = s0
+    r.s[1] = s1
+    r.s[2] = s2
+    r.s[3] = s3
+}
+
+/// Advances the generator by 2^192 steps in O(1) time (up to 2^64 non-overlapping streams).
+@overflow(wrap)
+pub fn Xoshiro256.long_jump(mut r: Xoshiro256) {
+    let s0: u64 = 0
+    let s1: u64 = 0
+    let s2: u64 = 0
+    let s3: u64 = 0
+    for i in 0..4u64 {
+        let word: u64 = LONG_JUMP_POLY[i]
+        for b in 0..64u64 {
+            if (word & (1u64 << b)) != 0 {
+                s0 ^= r.s[0]
+                s1 ^= r.s[1]
+                s2 ^= r.s[2]
+                s3 ^= r.s[3]
+            }
+            let _ = r.next_u64()
+        }
+    }
+    r.s[0] = s0
+    r.s[1] = s1
+    r.s[2] = s2
+    r.s[3] = s3
+}
+
+/// Returns a copy of `r` advanced by 2^128 steps without mutating `r`.
+pub fn Xoshiro256.jumped(r: Xoshiro256) -> Xoshiro256 {
+    let copy: Xoshiro256 = r
+    copy.jump()
+    copy
+}

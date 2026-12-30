@@ -1,0 +1,166 @@
+namespace cards.core
+
+test "suit and rank conversions round-trip" {
+    for s_idx in 0..4u8 {
+        let s = Suit.from_u8(s_idx)?
+        assert s.to_u8() == s_idx
+        assert Suit.from_char(s.code())? == s
+    }
+    assert (try Suit.from_u8(4)).is_err()
+
+    for r_idx in 0..13u8 {
+        let r = Rank.from_u8(r_idx)?
+        assert r.to_u8() == r_idx
+        assert Rank.from_char(r.code())? == r
+    }
+    assert (try Rank.from_u8(13)).is_err()
+    assert Rank.Two < Rank.Ten
+    assert Rank.Queen < Rank.King
+    assert Rank.King < Rank.Ace
+}
+
+test "all 52 cards index, suit, rank, and string round-trip" {
+    for i in 0..52u8 {
+        let c = Card.from_index(i)?
+        assert c.index() == i
+        let reconstructed = Card.new(c.suit(), c.rank())
+        assert reconstructed == c
+        let text = c.to_str()
+        assert text.len() == 2
+        assert Card.parse(text)? == c
+    }
+    assert (try Card.from_index(52)).is_err()
+    assert TWO_OF_CLUBS == Card.new(.Clubs, .Two)
+    assert JACK_OF_DIAMONDS == Card.new(.Diamonds, .Jack)
+    assert QUEEN_OF_SPADES == Card.new(.Spades, .Queen)
+}
+
+test "card parsing handles lowercase, 10-form, and rejects invalid inputs" {
+    assert Card.parse("2c")? == TWO_OF_CLUBS
+    assert Card.parse("10d")? == Card.new(.Diamonds, .Ten)
+    assert Card.parse("TD")? == Card.new(.Diamonds, .Ten)
+    assert Card.parse("qs")? == QUEEN_OF_SPADES
+    assert Card.parse("AS")? == Card.new(.Spades, .Ace)
+    assert (try Card.parse("")).is_err()
+    assert (try Card.parse("1C")).is_err()
+    assert (try Card.parse("11C")).is_err()
+    assert (try Card.parse("2X")).is_err()
+    assert (try Card.parse("2CC")).is_err()
+}
+
+test "card set suit masks partition the 52-card deck" {
+    let deck = CardSet.full_deck()
+    assert deck.len() == 52
+    assert !deck.is_empty()
+    assert CardSet.empty().is_empty()
+    assert CardSet.empty().len() == 0
+
+    let combined: CardSet = CardSet.empty()
+    for s in ALL_SUITS {
+        let suit_set = CardSet.of_suit(s)
+        assert suit_set.len() == 13
+        assert deck.suit_len(s) == 13
+        assert combined.is_disjoint(suit_set)
+        combined = combined.union(suit_set)
+    }
+    assert combined == deck
+    assert deck.complement().is_empty()
+    assert CardSet.empty().complement() == deck
+}
+
+test "card set extremes, higher_than, pop_lowest, and nth_card" {
+    let hand: CardSet = CardSet.empty()
+    hand.insert(Card.parse("3H")?)
+    hand.insert(Card.parse("QH")?)
+    hand.insert(Card.parse("AH")?)
+    hand.insert(Card.parse("2C")?)
+    hand.insert(Card.parse("AS")?)
+
+    assert hand.len() == 5
+    assert hand.is_void(.Diamonds)
+    assert !hand.is_void(.Hearts)
+    assert hand.suit_len(.Hearts) == 3
+    assert hand.lowest() == .Some(TWO_OF_CLUBS)
+    assert hand.highest() == .Some(Card.parse("AS")?)
+    assert hand.lowest_in_suit(.Hearts) == .Some(Card.parse("3H")?)
+    assert hand.highest_in_suit(.Hearts) == .Some(Card.parse("AH")?)
+    assert hand.lowest_in_suit(.Diamonds) == .None
+
+    let higher_hearts = hand.higher_than(Card.parse("TH")?)
+    assert higher_hearts.len() == 2
+    assert higher_hearts.contains(Card.parse("QH")?)
+    assert higher_hearts.contains(Card.parse("AH")?)
+    assert hand.higher_than(Card.parse("AS")?).is_empty()
+
+    assert hand.nth_card(0) == .Some(Card.parse("2C")?)
+    assert hand.nth_card(1) == .Some(Card.parse("3H")?)
+    assert hand.nth_card(2) == .Some(Card.parse("QH")?)
+    assert hand.nth_card(3) == .Some(Card.parse("AH")?)
+    assert hand.nth_card(4) == .Some(Card.parse("AS")?)
+    assert hand.nth_card(5) == .None
+
+    let drained: CardSet = hand
+    let count: u8 = 0
+    while drained.pop_lowest() is .Some(c) {
+        assert hand.nth_card(count) == .Some(c)
+        count += 1
+    }
+    assert count == 5
+    assert drained.is_empty()
+}
+
+test "card list operations and round-trip with card set" {
+    let deck = CardList.full_deck()
+    assert deck.len() == 52
+    assert deck.get(0) == .Some(TWO_OF_CLUBS)
+    assert deck.get(51) == .Some(Card.parse("AS")?)
+    assert deck.get(52) == .None
+    assert (try deck.push(TWO_OF_CLUBS)).is_err()
+    assert deck.to_card_set() == CardSet.full_deck()
+
+    let hearts = CardList.from_card_set(CardSet.of_suit(.Hearts))
+    assert hearts.len() == 13
+    assert hearts.get(0) == .Some(Card.parse("2H")?)
+    assert hearts.get(12) == .Some(Card.parse("AH")?)
+
+    hearts.swap(0, 12)
+    assert hearts.get(0) == .Some(Card.parse("AH")?)
+    assert hearts.get(12) == .Some(Card.parse("2H")?)
+    assert hearts.pop() == .Some(Card.parse("2H")?)
+    assert hearts.len() == 12
+}
+
+test "seat navigation and partnership teams" {
+    assert Seat.North.next() == .East
+    assert Seat.East.next() == .South
+    assert Seat.South.next() == .West
+    assert Seat.West.next() == .North
+    assert Seat.North.prev() == .West
+    assert Seat.North.partner() == .South
+    assert Seat.East.partner() == .West
+    assert Seat.North.team() == 0
+    assert Seat.South.team() == 0
+    assert Seat.East.team() == 1
+    assert Seat.West.team() == 1
+    assert Seat.East.advance(2) == .West
+    assert (try Seat.from_u8(4)).is_err()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_core_zero_alloc_workload() -> u64 {
+    let deck = CardSet.full_deck()
+    let hearts = deck.cards_of_suit(.Hearts)
+    let acc: u64 = 0
+    for k in 0..13u8 {
+        if hearts.nth_card(k) is .Some(c) {
+            acc += c.index_u64()
+        }
+    }
+    let list = CardList.from_card_set(hearts)
+    list.swap(0, 12)
+    acc + list.to_card_set().len().to_u64()
+}
+
+test "core card set and card list hot paths perform zero heap allocations" {
+    assert run_core_zero_alloc_workload() > 0
+}

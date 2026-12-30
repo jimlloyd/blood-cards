@@ -1,0 +1,106 @@
+namespace cards.rng
+
+test "xoshiro256 deterministic seeding and zero-state guard" {
+    let a = Xoshiro256.from_seed(42)
+    let b = Xoshiro256.from_seed(42)
+    for _ in 0..16u64 {
+        assert a.next_u64() == b.next_u64()
+    }
+
+    let a2 = Xoshiro256.from_seed(42)
+    let c = Xoshiro256.from_seed(43)
+    assert a2.next_u64() != c.next_u64()
+
+    let z = Xoshiro256.from_state([0, 0, 0, 0])
+    let st = z.state()
+    assert (st[0] | st[1] | st[2] | st[3]) != 0
+    assert z.next_u64() != 0
+}
+
+test "xoshiro256 jump and stream derivation produce distinct sequences" {
+    let base = Xoshiro256.from_seed(12345)
+    let snapshot = base
+    let jumped = base.jumped()
+    assert base == snapshot
+    assert jumped != base
+
+    let long_j = base
+    long_j.long_jump()
+    assert long_j != base
+    assert long_j != jumped
+
+    let s0 = Xoshiro256.from_stream(99, 0)
+    let s1 = Xoshiro256.from_stream(99, 1)
+    assert s0.next_u64() != s1.next_u64()
+}
+
+test "below_u64 respects bounds including edge cases" {
+    let r = Xoshiro256.from_seed(7)
+    assert r.below_u64(1) == 0
+
+    let seen_zero: bool = false
+    let seen_twelve: bool = false
+    for _ in 0..500u64 {
+        let v = r.below_u64(13)
+        assert v < 13
+        if v == 0 { seen_zero = true }
+        if v == 12 { seen_twelve = true }
+    }
+    assert seen_zero && seen_twelve
+
+    for _ in 0..100u64 {
+        assert r.below_u64(64) < 64
+        assert r.below_u64(52) < 52
+    }
+}
+
+test "below_u128 samples full 96-bit 4x13 deal range cleanly" {
+    // Exact D for 4x13 = 53,644,737,765,488,792,839,237,440,000
+    let deal_count = uint.U128.from_halves(0x0000_0000_ad55_e315, 0x634d_da65_8bf4_9200)
+    let r = Xoshiro256.from_seed_u128(uint.U128.from_halves(0xdead_beef, 0xcafe_babe))
+
+    assert r.below_u128(uint.U128.one()).is_zero()
+
+    let saw_high_bit: bool = false
+    for _ in 0..256u64 {
+        let sample = r.below_u128(deal_count)
+        assert sample.lt(deal_count)
+        if sample.high_u64() > 0x5000_0000 {
+            saw_high_bit = true
+        }
+    }
+    assert saw_high_bit
+
+    // Exact 2^64 boundary (bit_len == 65)
+    let pow64 = uint.U128.from_halves(1, 0)
+    for _ in 0..64u64 {
+        let v = r.below_u128(pow64)
+        assert v.lt(pow64)
+        assert v.high_u64() == 0
+    }
+}
+
+test "property: below_u128 always stays strictly below arbitrary bound" (seed: u64, mut random: std.Tape) {
+    let hi = random.pick(1_000_000_000)
+    let lo = random.pick(1_000_000_000) + 1
+    let bound = uint.U128.from_halves(hi, lo)
+    let r = Xoshiro256.from_seed(seed)
+    let v = r.below_u128(bound)
+    assert v.lt(bound)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_rng_zero_alloc_workload() -> u64 {
+    let deal_count = uint.U128.from_halves(0x0000_0000_ad55_e315, 0x634d_da65_8bf4_9200)
+    let r = Xoshiro256.from_seed(123456)
+    let acc: u64 = 0
+    for _ in 0..64u64 {
+        let x = r.below_u128(deal_count)
+        acc ^= x.low_u64()
+    }
+    acc
+}
+
+test "xoshiro256 and below_u128 perform zero heap allocations" {
+    assert run_rng_zero_alloc_workload() != 0
+}

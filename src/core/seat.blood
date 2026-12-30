@@ -1,0 +1,81 @@
+namespace cards.core
+
+/// Error returned when a raw byte does not correspond to a valid 4-player seat (0..3).
+@derive(Copy, Eq, Show)
+pub struct InvalidSeat {
+    pub raw: u8
+}
+
+/// One of the four seats around a standard card table (clockwise order).
+@repr(u8)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Seat {
+    North
+    East
+    South
+    West
+}
+
+/// All four seats in clockwise order.
+pub const ALL_SEATS: [Seat; 4] = [.North, .East, .South, .West]
+
+/// Converts a 0..3 index into a Seat.
+pub fn Seat.from_u8(v: u8) -> Seat fails { InvalidSeat } {
+    match v {
+        0 => .North
+        1 => .East
+        2 => .South
+        3 => .West
+        _ => fail InvalidSeat { raw: v }
+    }
+}
+
+/// Converts any u8 modulo 4 into a Seat.
+pub fn Seat.from_u8_mod4(v: u8) -> Seat {
+    match v & 3 {
+        0 => .North
+        1 => .East
+        2 => .South
+        _ => .West
+    }
+}
+
+/// Returns the 0..3 index of a Seat.
+pub fn Seat.to_u8(s: Seat) -> u8 {
+    match s {
+        .North => 0
+        .East => 1
+        .South => 2
+        .West => 3
+    }
+}
+
+/// Returns the 0..3 index of a Seat as u64 for array indexing.
+pub fn Seat.index(s: Seat) -> u64 {
+    s.to_u8().to_u64()
+}
+
+/// Returns the next seat clockwise (left of `s`).
+pub fn Seat.next(s: Seat) -> Seat {
+    Seat.from_u8_mod4(s.to_u8() + 1)
+}
+
+/// Returns the previous seat counter-clockwise (right of `s`).
+pub fn Seat.prev(s: Seat) -> Seat {
+    Seat.from_u8_mod4(s.to_u8() + 3)
+}
+
+/// Returns the seat across the table (partner in 2v2 games like Spades/Bridge).
+pub fn Seat.partner(s: Seat) -> Seat {
+    Seat.from_u8_mod4(s.to_u8() ^ 2)
+}
+
+/// Advances clockwise by `steps` seats (modulo 4).
+pub fn Seat.advance(s: Seat, steps: u8) -> Seat {
+    Seat.from_u8_mod4(s.to_u8() + (steps & 3))
+}
+
+/// Returns the partnership team index (0 for North/South, 1 for East/West).
+pub fn Seat.team(s: Seat) -> u8 {
+    s.to_u8() & 1
+}

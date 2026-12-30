@@ -1,0 +1,4 @@
+Package {
+    name: "cards",
+    deps: [Dep { name: "uint", source: .Blood }],
+}
