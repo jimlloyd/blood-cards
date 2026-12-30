@@ -193,7 +193,7 @@ Every trick-taking game module provides a consistent API:
 - **Following Suit & Breaking Hearts**:
   - Must follow the led suit if able.
   - Hearts cannot be led until Hearts are broken, unless the leader holds **only** Hearts.
-  - **`Q♠` breaks Hearts by default (Confirmed)**: `queen_breaks_hearts: true` (configurable). Playing any Heart or `Q♠` sets `hearts_broken = true`.
+  - **`Q♠` does not break Hearts by default (Confirmed)**: `queen_breaks_hearts: false` (configurable). Playing any Heart sets `hearts_broken = true`; `Q♠` does so only when the option is on.
 - **Trick Resolution**:
   - No trump suit; highest card of the led suit wins the trick and leads next.
 - **Scoring**:
@@ -336,7 +336,7 @@ Every trick-taking game module provides a consistent API:
     - True hidden opponent hands from any real simulated game ALWAYS satisfy `space.rank(actual_opponents)` without error (the real world is ALWAYS inside the subset!).
 - **Hidden-Information Tests**: for every policy, changing what a player cannot see (the other hands and, in Hearts, the passes it took no part in), in any way that fits what it knows, never changes its choice. In a sampled world, each player's own `undetermined_space` contains the hands of that world.
 - **Hearts & Spades Rules & Edge Cases**:
-  - Hearts: `2♣` mandatory lead, Trick 1 no-blood + all-penalty exception, `Q♠` breaking Hearts, forced Hearts lead, Shooting the Moon (both modes), `J♦` variant, 4-hand pass rotation, 26-point conservation, match termination.
+  - Hearts: `2♣` mandatory lead, Trick 1 no-blood + all-penalty exception, `Q♠` breaking Hearts only when configured, forced Hearts lead, Shooting the Moon (both modes), `J♦` variant, 4-hand pass rotation, 26-point conservation, match termination.
   - Spades: bidding, Nil/Blind Nil success & failure, making vs. setting contracts, 10-bag `-100` rollover, trump vs. led-suit resolution, Spades-broken lead restriction, match termination.
 - **Zero-Allocation Tests**: `@budget(max_heap_allocs: 0)` wrappers for dealing, full-deal bijection, `UndeterminedSpace`, and full-hand simulations.
 - **Concurrency & Determinism Tests**: bit-identical results across `BLOOD_THREADS=1` vs. multi-threaded `PoolTasks`, plus `std.tasks.Tasks.Deterministic` tests.
@@ -368,7 +368,7 @@ cards/
 | Topic | Confirmed Decision |
 |---|---|
 | Full-deal bijection (`0..D-1`) | Fast mixed-radix combinadic (`2` `U128 / u64` divisions + pure `u64` inner loop + `.rodata` Pascal's triangle) |
-| Hearts `Q♠` breaks Hearts | Yes by default (`queen_breaks_hearts: true`, configurable) |
+| Hearts `Q♠` breaks Hearts | No by default (`queen_breaks_hearts: false`, configurable) |
 | Hearts passing | Multi-hand matches default to Left/Right/Across/Hold; single-hand runs default to `Hold` (configurable) |
 | Hearts player count | 4-player Hearts in v1; 3/5-player variants deferred |
 | `deal_id: U128` placement | Stored alongside hot `GameState` (not inside `HeartsState`/`SpadesState`) |

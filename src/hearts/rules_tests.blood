@@ -48,7 +48,7 @@ test "legal moves: follow suit, hearts shut until broken, no points on trick one
             let legal = state.legal_moves()
             assert !legal.is_empty() && legal.is_subset_of(hand)
             if state.trick.is_empty() {
-                let open = !state.played.intersect(penalty_cards_set()).is_empty()
+                let open = !state.played.is_disjoint(hearts)
                 if state.trick_no > 0 && !open && !hand.is_subset_of(hearts) {
                     assert legal == hand.difference(hearts)
                     if !hand.is_disjoint(hearts) { shut += 1 }
