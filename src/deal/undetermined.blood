@@ -1,0 +1,423 @@
+namespace cards.deal
+
+priv const MAX_HAND: u64 = 13
+priv const DP_STRIDE: u64 = 14
+priv const DP_LEN: u64 = 196
+
+priv fn dp_idx(r0: u64, r1: u64) -> u64 {
+    r0 * DP_STRIDE + r1
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn dp3_val(u_abc_len: u64, r0: u64, r1: u64) -> u64 {
+    if r0 + r1 > u_abc_len {
+        return 0
+    }
+    binom(u_abc_len, r0) * binom(u_abc_len - r0, r1)
+}
+
+/// Exact mid-game undetermined-card subset solver and bijection (`0..D_sub-1`).
+///
+/// Given a pool of `undetermined` cards, known `fixed` cards per opponent,
+/// target `hand_sizes` (each <= 13), and per-opponent `allowed` card masks:
+/// - Cards allowed for 0 opponents make the space impossible (`count == 0`).
+/// - Cards allowed for exactly 1 opponent are forced deterministically into `eff_fixed`.
+/// - All remaining undetermined cards partition into at most 4 eligibility groups:
+///   `u_ab` ({0,1}), `u_ac` ({0,2}), `u_bc` ({1,2}), and `u_abc` ({0,1,2}).
+///
+/// A 4-stage stack-allocated DP (three 1D stages + closed-form final stage) computes
+/// exact `D_sub` (strictly < 2^57 for <= 39 undetermined cards) and provides an
+/// exact, zero-allocation bijection `unrank` <-> `rank` plus zero-rejection uniform sampling.
+@derive(Eq)
+pub struct UndeterminedSpace {
+    priv eff_fixed: [cards.core.CardSet; 3] = [cards.core.CardSet.empty(); 3]
+    priv hand_sizes: [u8; 3] = [0; 3]
+    priv allowed_u: [cards.core.CardSet; 3] = [cards.core.CardSet.empty(); 3]
+    priv u_ab: cards.core.CardSet = cards.core.CardSet.empty()
+    priv u_ac: cards.core.CardSet = cards.core.CardSet.empty()
+    priv u_bc: cards.core.CardSet = cards.core.CardSet.empty()
+    priv u_abc: cards.core.CardSet = cards.core.CardSet.empty()
+    priv n0: u8 = 0
+    priv n1: u8 = 0
+    priv n2: u8 = 0
+    priv dp1: [u64; 196] = [0; 196]
+    priv dp2: [u64; 196] = [0; 196]
+    priv total: u64 = 0
+}
+
+/// Builds an exact `UndeterminedSpace` from game-agnostic per-opponent constraints.
+///
+/// - `undetermined`: cards whose owner among the 3 opponents is unknown.
+/// - `fixed`: cards already known to belong to each opponent (e.g. unplayed passed cards).
+/// - `hand_sizes`: total remaining hand size of each opponent (including `fixed`, each <= 13).
+/// - `allowed`: bitmask of cards each opponent is legally permitted to hold (e.g. excluding void suits
+///   and Trick-1 non-penalty cards).
+pub fn UndeterminedSpace.build(
+    undetermined: cards.core.CardSet,
+    fixed: [cards.core.CardSet; 3],
+    hand_sizes: [u8; 3],
+    allowed: [cards.core.CardSet; 3],
+) -> UndeterminedSpace {
+    let empty_space = UndeterminedSpace {}
+
+    // Fixed hands must be pairwise disjoint and disjoint from undetermined.
+    let f0 = fixed[0]
+    let f1 = fixed[1]
+    let f2 = fixed[2]
+    if !f0.is_disjoint(f1) || !f0.is_disjoint(f2) || !f1.is_disjoint(f2) {
+        return empty_space
+    }
+    let all_fixed = f0.union(f1).union(f2)
+    if !all_fixed.is_disjoint(undetermined) {
+        return empty_space
+    }
+
+    // Validate hand sizes and total card conservation.
+    if hand_sizes[0].to_u64() > MAX_HAND || hand_sizes[1].to_u64() > MAX_HAND || hand_sizes[2].to_u64() > MAX_HAND {
+        return empty_space
+    }
+    if f0.len() > hand_sizes[0] || f1.len() > hand_sizes[1] || f2.len() > hand_sizes[2] {
+        return empty_space
+    }
+    let need0: u8 = hand_sizes[0] - f0.len()
+    let need1: u8 = hand_sizes[1] - f1.len()
+    let need2: u8 = hand_sizes[2] - f2.len()
+    if need0 + need1 + need2 != undetermined.len() {
+        return empty_space
+    }
+
+    // Restrict allowed masks to the undetermined pool; every undetermined card must have >= 1 eligible opponent.
+    let a0 = allowed[0].intersect(undetermined)
+    let a1 = allowed[1].intersect(undetermined)
+    let a2 = allowed[2].intersect(undetermined)
+    if a0.union(a1).union(a2) != undetermined {
+        return empty_space
+    }
+
+    // Partition undetermined into the 7 non-empty 3-bit eligibility mask groups via O(1) bit ops.
+    let a0_bits: u64 = a0.bits()
+    let a1_bits: u64 = a1.bits()
+    let a2_bits: u64 = a2.bits()
+
+    let only0 = cards.core.CardSet.from_bits_masked(a0_bits & ~a1_bits & ~a2_bits)
+    let only1 = cards.core.CardSet.from_bits_masked(~a0_bits & a1_bits & ~a2_bits)
+    let only2 = cards.core.CardSet.from_bits_masked(~a0_bits & ~a1_bits & a2_bits)
+
+    if only0.len() > need0 || only1.len() > need1 || only2.len() > need2 {
+        return empty_space
+    }
+
+    let eff_fixed: [cards.core.CardSet; 3] = [
+        f0.union(only0),
+        f1.union(only1),
+        f2.union(only2),
+    ]
+    let n0: u64 = (need0 - only0.len()).to_u64()
+    let n1: u64 = (need1 - only1.len()).to_u64()
+    let n2: u64 = (need2 - only2.len()).to_u64()
+
+    let u_ab = cards.core.CardSet.from_bits_masked(a0_bits & a1_bits & ~a2_bits)
+    let u_ac = cards.core.CardSet.from_bits_masked(a0_bits & ~a1_bits & a2_bits)
+    let u_bc = cards.core.CardSet.from_bits_masked(~a0_bits & a1_bits & a2_bits)
+    let u_abc = cards.core.CardSet.from_bits_masked(a0_bits & a1_bits & a2_bits)
+
+    let len_ab: u64 = u_ab.len().to_u64()
+    let len_ac: u64 = u_ac.len().to_u64()
+    let len_bc: u64 = u_bc.len().to_u64()
+    let len_abc: u64 = u_abc.len().to_u64()
+
+    // Stage 2: U_BC (b to opp 1, len_bc - b to opp 2) + U_ABC
+    let dp2: [u64; 196] = [0; 196]
+    for r0 in 0..(n0 + 1) {
+        for r1 in 0..(n1 + 1) {
+            let max_b: u64 = min_u64(len_bc, r1)
+            let acc: u64 = 0
+            for b in 0..(max_b + 1) {
+                let tail: u64 = dp3_val(len_abc, r0, r1 - b)
+                if tail > 0 {
+                    acc += binom(len_bc, b) * tail
+                }
+            }
+            dp2[dp_idx(r0, r1)] = acc
+        }
+    }
+
+    // Stage 1: U_AC (a to opp 0, len_ac - a to opp 2) + Stage 2
+    let dp1: [u64; 196] = [0; 196]
+    for r0 in 0..(n0 + 1) {
+        for r1 in 0..(n1 + 1) {
+            let max_a: u64 = min_u64(len_ac, r0)
+            let acc: u64 = 0
+            for a in 0..(max_a + 1) {
+                let tail: u64 = dp2[dp_idx(r0 - a, r1)]
+                if tail > 0 {
+                    acc += binom(len_ac, a) * tail
+                }
+            }
+            dp1[dp_idx(r0, r1)] = acc
+        }
+    }
+
+    // Stage 0: U_AB (a to opp 0, len_ab - a to opp 1) at the single starting state (n0, n1)
+    let max_a0: u64 = min_u64(len_ab, n0)
+    let total: u64 = 0
+    for a in 0..(max_a0 + 1) {
+        let b: u64 = len_ab - a
+        if b <= n1 {
+            let tail: u64 = dp1[dp_idx(n0 - a, n1 - b)]
+            if tail > 0 {
+                total += binom(len_ab, a) * tail
+            }
+        }
+    }
+
+    UndeterminedSpace {
+        eff_fixed,
+        hand_sizes,
+        allowed_u: [a0, a1, a2],
+        u_ab,
+        u_ac,
+        u_bc,
+        u_abc,
+        n0: n0.to_u8(),
+        n1: n1.to_u8(),
+        n2: n2.to_u8(),
+        dp1,
+        dp2,
+        total,
+    }
+}
+
+/// Returns the exact count `D_sub` of valid opponent arrangements as `uint.U128`.
+pub fn UndeterminedSpace.count(space: UndeterminedSpace) -> uint.U128 {
+    uint.U128.from_u64(space.total)
+}
+
+/// Returns the exact count `D_sub` as `u64` (always exact since `D_sub < 2^57` for <= 39 cards).
+pub fn UndeterminedSpace.count_u64(space: UndeterminedSpace) -> u64 {
+    space.total
+}
+
+/// Returns true iff no valid arrangement satisfies the constraints (`D_sub == 0`).
+pub fn UndeterminedSpace.is_empty(space: UndeterminedSpace) -> bool {
+    space.total == 0
+}
+
+/// Unranks `id` in `0..space.count()` into the 3 opponents' complete remaining hands
+/// (including fixed and forced cards). Exact bijection with `UndeterminedSpace.rank`.
+pub fn UndeterminedSpace.unrank(
+    space: UndeterminedSpace,
+    id: uint.U128,
+) -> [cards.core.CardSet; 3] fails { DealOutOfRange } {
+    if !id.lt(space.count()) {
+        fail DealOutOfRange {}
+    }
+    space.unrank_u64_unchecked(id.low_u64())
+}
+
+/// Fast path for unranking an already-validated `id < space.count_u64()`.
+pub fn UndeterminedSpace.unrank_u64_unchecked(
+    space: UndeterminedSpace,
+    id: u64,
+) -> [cards.core.CardSet; 3] requires id < space.total {
+    let h0 = space.eff_fixed[0]
+    let h1 = space.eff_fixed[1]
+    let h2 = space.eff_fixed[2]
+
+    let rem: u64 = id
+    let r0: u64 = space.n0.to_u64()
+    let r1: u64 = space.n1.to_u64()
+
+    // Stage 0: U_AB
+    let len_ab: u64 = space.u_ab.len().to_u64()
+    let max_a0: u64 = min_u64(len_ab, r0)
+    for a in 0..(max_a0 + 1) {
+        let b: u64 = len_ab - a
+        if b <= r1 {
+            let tail: u64 = space.dp1[dp_idx(r0 - a, r1 - b)]
+            if tail > 0 {
+                let ways: u64 = binom(len_ab, a) * tail
+                if rem < ways {
+                    let group_rank: u64 = rem / tail
+                    rem = rem % tail
+                    let pick_a = unrank_subset_in_pool(space.u_ab, a.to_u8(), group_rank)
+                    h0 = h0.union(pick_a)
+                    h1 = h1.union(space.u_ab.difference(pick_a))
+                    r0 -= a
+                    r1 -= b
+                    break
+                }
+                rem -= ways
+            }
+        }
+    }
+
+    // Stage 1: U_AC
+    let len_ac: u64 = space.u_ac.len().to_u64()
+    let max_a1: u64 = min_u64(len_ac, r0)
+    for a in 0..(max_a1 + 1) {
+        let tail: u64 = space.dp2[dp_idx(r0 - a, r1)]
+        if tail > 0 {
+            let ways: u64 = binom(len_ac, a) * tail
+            if rem < ways {
+                let group_rank: u64 = rem / tail
+                rem = rem % tail
+                let pick_a = unrank_subset_in_pool(space.u_ac, a.to_u8(), group_rank)
+                h0 = h0.union(pick_a)
+                h2 = h2.union(space.u_ac.difference(pick_a))
+                r0 -= a
+                break
+            }
+            rem -= ways
+        }
+    }
+
+    // Stage 2: U_BC
+    let len_bc: u64 = space.u_bc.len().to_u64()
+    let len_abc: u64 = space.u_abc.len().to_u64()
+    let max_b2: u64 = min_u64(len_bc, r1)
+    for b in 0..(max_b2 + 1) {
+        let tail: u64 = dp3_val(len_abc, r0, r1 - b)
+        if tail > 0 {
+            let ways: u64 = binom(len_bc, b) * tail
+            if rem < ways {
+                let group_rank: u64 = rem / tail
+                rem = rem % tail
+                let pick_b = unrank_subset_in_pool(space.u_bc, b.to_u8(), group_rank)
+                h1 = h1.union(pick_b)
+                h2 = h2.union(space.u_bc.difference(pick_b))
+                r1 -= b
+                break
+            }
+            rem -= ways
+        }
+    }
+
+    // Stage 3: U_ABC (closed-form mixed-radix over 3 opponents)
+    if len_abc > 0 {
+        let b_ways: u64 = binom(len_abc - r0, r1)
+        let rank_a: u64 = rem / b_ways
+        let rank_b: u64 = rem % b_ways
+        let pick_a = unrank_subset_in_pool(space.u_abc, r0.to_u8(), rank_a)
+        let rest = space.u_abc.difference(pick_a)
+        let pick_b = unrank_subset_in_pool(rest, r1.to_u8(), rank_b)
+        let pick_c = rest.difference(pick_b)
+        h0 = h0.union(pick_a)
+        h1 = h1.union(pick_b)
+        h2 = h2.union(pick_c)
+    }
+
+    [h0, h1, h2]
+}
+
+/// Ranks a valid triple of opponent hands back into its exact index in `0..space.count()`.
+/// Exact inverse of `UndeterminedSpace.unrank`.
+pub fn UndeterminedSpace.rank(
+    space: UndeterminedSpace,
+    hands: [cards.core.CardSet; 3],
+) -> uint.U128 fails { InvalidDeal } {
+    if space.total == 0 {
+        fail InvalidDeal {}
+    }
+    let h0 = hands[0]
+    let h1 = hands[1]
+    let h2 = hands[2]
+    if h0.len() != space.hand_sizes[0] || h1.len() != space.hand_sizes[1] || h2.len() != space.hand_sizes[2] {
+        fail InvalidDeal {}
+    }
+    if !h0.is_disjoint(h1) || !h0.is_disjoint(h2) || !h1.is_disjoint(h2) {
+        fail InvalidDeal {}
+    }
+    if !space.eff_fixed[0].is_subset_of(h0) || !space.eff_fixed[1].is_subset_of(h1) || !space.eff_fixed[2].is_subset_of(h2) {
+        fail InvalidDeal {}
+    }
+
+    let v0 = h0.difference(space.eff_fixed[0])
+    let v1 = h1.difference(space.eff_fixed[1])
+    let v2 = h2.difference(space.eff_fixed[2])
+    if !v0.is_subset_of(space.allowed_u[0]) || !v1.is_subset_of(space.allowed_u[1]) || !v2.is_subset_of(space.allowed_u[2]) {
+        fail InvalidDeal {}
+    }
+
+    let expected_var = space.u_ab.union(space.u_ac).union(space.u_bc).union(space.u_abc)
+    if v0.union(v1).union(v2) != expected_var {
+        fail InvalidDeal {}
+    }
+
+    let acc: u64 = 0
+    let r0: u64 = space.n0.to_u64()
+    let r1: u64 = space.n1.to_u64()
+
+    // Stage 0: U_AB
+    let len_ab: u64 = space.u_ab.len().to_u64()
+    let pick_ab_a = v0.intersect(space.u_ab)
+    let a0: u64 = pick_ab_a.len().to_u64()
+    let b0: u64 = len_ab - a0
+    for a in 0..a0 {
+        let b: u64 = len_ab - a
+        if b <= r1 {
+            let tail: u64 = space.dp1[dp_idx(r0 - a, r1 - b)]
+            if tail > 0 {
+                acc += binom(len_ab, a) * tail
+            }
+        }
+    }
+    let tail0: u64 = space.dp1[dp_idx(r0 - a0, r1 - b0)]
+    acc += rank_subset_in_pool(space.u_ab, pick_ab_a) * tail0
+    r0 -= a0
+    r1 -= b0
+
+    // Stage 1: U_AC
+    let len_ac: u64 = space.u_ac.len().to_u64()
+    let pick_ac_a = v0.intersect(space.u_ac)
+    let a1: u64 = pick_ac_a.len().to_u64()
+    for a in 0..a1 {
+        let tail: u64 = space.dp2[dp_idx(r0 - a, r1)]
+        if tail > 0 {
+            acc += binom(len_ac, a) * tail
+        }
+    }
+    let tail1: u64 = space.dp2[dp_idx(r0 - a1, r1)]
+    acc += rank_subset_in_pool(space.u_ac, pick_ac_a) * tail1
+    r0 -= a1
+
+    // Stage 2: U_BC
+    let len_bc: u64 = space.u_bc.len().to_u64()
+    let len_abc: u64 = space.u_abc.len().to_u64()
+    let pick_bc_b = v1.intersect(space.u_bc)
+    let b2: u64 = pick_bc_b.len().to_u64()
+    for b in 0..b2 {
+        let tail: u64 = dp3_val(len_abc, r0, r1 - b)
+        if tail > 0 {
+            acc += binom(len_bc, b) * tail
+        }
+    }
+    let tail2: u64 = dp3_val(len_abc, r0, r1 - b2)
+    acc += rank_subset_in_pool(space.u_bc, pick_bc_b) * tail2
+    r1 -= b2
+
+    // Stage 3: U_ABC
+    if len_abc > 0 {
+        let pick_abc_a = v0.intersect(space.u_abc)
+        let rest = space.u_abc.difference(pick_abc_a)
+        let pick_abc_b = v1.intersect(rest)
+        let rank_a: u64 = rank_subset_in_pool(space.u_abc, pick_abc_a)
+        let rank_b: u64 = rank_subset_in_pool(rest, pick_abc_b)
+        acc += rank_a * binom(len_abc - r0, r1) + rank_b
+    }
+
+    uint.U128.from_u64(acc)
+}
+
+/// Samples an unbiased, zero-rejection uniform arrangement from `0..space.count()`,
+/// returning `(opponent_hands, subset_id)`.
+pub fn UndeterminedSpace.sample(
+    space: UndeterminedSpace,
+    mut rng: cards.rng.Xoshiro256,
+) -> ([cards.core.CardSet; 3], uint.U128) requires space.total > 0 {
+    let id: u64 = rng.below_u64(space.total)
+    (space.unrank_u64_unchecked(id), uint.U128.from_u64(id))
+}
