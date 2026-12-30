@@ -4,7 +4,7 @@ namespace cards.hearts
 ///
 /// Exposes only information legally visible to `seat` (own hand, cards passed and received by
 /// `seat`, played and taken cards, current trick, public points, voids, and broken-hearts status).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct HeartsView {
     pub seat: cards.core.Seat
     pub hand: cards.core.CardSet

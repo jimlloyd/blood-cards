@@ -1,7 +1,7 @@
 namespace cards.spades
 
 /// Imperfect-information observation of a Spades hand from a single seat's perspective.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct SpadesView {
     pub seat: cards.core.Seat
     pub hand: cards.core.CardSet
