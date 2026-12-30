@@ -58,7 +58,7 @@ test "spades: at every play, the real hands are among the possible ones, and lea
                 assert st.legal_moves().cards_of_suit(.Spades).is_empty()
                 barred += 1
             }
-            let card = random_play(st, mut rng)
+            let card = random_play(st.legal_moves(), mut rng)
             st.apply_play(card)?
         }
     }

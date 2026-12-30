@@ -1,0 +1,38 @@
+namespace cards.spades
+
+test "view: who played each card and who took it, and a sampled world looks the same" {
+    let rng = cards.rng.Xoshiro256.from_seed(74)
+    let plays: u64 = 0
+    for _ in 0..20u64 {
+        let state = SpadesState.from_deal(cards.deal.Deal4.random_fast(mut rng), .North, SpadesRules.standard())
+        while state.phase == .Bidding { state.apply_bid_legal(random_bid(mut rng)) }
+        let empty = cards.core.CardSet.empty()
+        let played: [cards.core.CardSet; 4] = [empty; 4]
+        let taken: [cards.core.CardSet; 4] = [empty; 4]
+        while state.phase == .Playing {
+            let me = state.current_seat()
+            let (hands, _) = state.undetermined_space(me).sample(mut rng)
+            let world = state.with_opponent_hands(me, hands)
+            assert world.observation(me) == state.observation(me)
+            assert heuristic_play(world.observation(me), world.legal_moves())
+                == heuristic_play(state.observation(me), state.legal_moves())
+
+            let trick = state.trick
+            let card = random_play(state.legal_moves(), mut rng)
+            state.apply_play(card)?
+            let _ = trick.play_with_trump(card, .Spades)
+            played[me.index()].insert(card)
+            if trick.is_complete() {
+                let w = trick.winning_seat.index()
+                taken[w] = taken[w].union(trick.played_set())
+            }
+            for s in cards.core.ALL_SEATS {
+                let view = state.observation(s)
+                assert view.played_by == played
+                assert view.taken_by == taken
+            }
+            plays += 1
+        }
+    }
+    assert plays == 20 * 52
+}

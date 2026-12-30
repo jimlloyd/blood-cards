@@ -2,14 +2,17 @@ namespace cards.hearts
 
 /// Imperfect-information observation of a Hearts hand from a single seat's perspective.
 ///
-/// Exposes only information legally visible to `seat` (own hand, cards passed by `seat`,
-/// played cards, current trick, public points, voids, and broken-hearts status).
-@derive(Copy, Eq, Show)
+/// Exposes only information legally visible to `seat` (own hand, cards passed and received by
+/// `seat`, played and taken cards, current trick, public points, voids, and broken-hearts status).
+@derive(Eq, Show)
 pub struct HeartsView {
     pub seat: cards.core.Seat
     pub hand: cards.core.CardSet
     pub passed_by_me: cards.core.CardSet
+    pub passed_to_me: cards.core.CardSet
     pub played: cards.core.CardSet
+    pub played_by: [cards.core.CardSet; 4]
+    pub taken_by: [cards.core.CardSet; 4]
     pub voids: [u8; 4]
     pub penalty_only_trick1: u8
     pub hand_sizes: [u8; 4]
@@ -30,6 +33,8 @@ pub struct HeartsView {
 pub struct HeartsState {
     pub hands: [cards.core.CardSet; 4]
     pub played: cards.core.CardSet
+    pub played_by: [cards.core.CardSet; 4]
+    pub taken_by: [cards.core.CardSet; 4]
     pub voids: [u8; 4]
     pub penalty_only_trick1: u8
     pub passed_out: [cards.core.CardSet; 4]
@@ -41,6 +46,15 @@ pub struct HeartsState {
     pub hearts_broken: bool
     pub pass_dir: PassDirection
     pub rules: HeartsRules
+}
+
+priv fn pass_sender(dir: PassDirection, to: cards.core.Seat) -> cards.core.Seat {
+    match dir {
+        .Left => to.prev()
+        .Right => to.next()
+        .Across => to.partner()
+        .Hold => to
+    }
 }
 
 priv fn find_two_of_clubs_holder(hands: [cards.core.CardSet; 4]) -> cards.core.Seat {
@@ -59,11 +73,15 @@ pub fn HeartsState.from_deal(
     rules: HeartsRules,
 ) -> HeartsState {
     let empty = cards.core.CardSet.empty()
-    let leader = find_two_of_clubs_holder(deal.hands)
+    // Before a pass, who holds the two of clubs is hidden, and every view copies the trick.
+    // `apply_passes_legal` sets the real leader.
+    let leader: cards.core.Seat = if pass_dir == .Hold { find_two_of_clubs_holder(deal.hands) } else { .North }
     let phase: HeartsPhase = if pass_dir == .Hold { .Playing } else { .Passing }
     HeartsState {
         hands: deal.hands,
         played: empty,
+        played_by: [empty; 4],
+        taken_by: [empty; 4],
         voids: [0; 4],
         penalty_only_trick1: 0,
         passed_out: [empty; 4],
@@ -192,12 +210,16 @@ pub fn HeartsState.apply_play_legal(mut state: HeartsState, card: cards.core.Car
 
     state.hands[s_idx].remove(card)
     state.played.insert(card)
+    state.played_by[s_idx].insert(card)
     let _ = state.trick.play_no_trump(card)
 
     if state.trick.is_complete() {
         let winner = state.trick.winning_seat
-        state.points_taken[winner.index()] += trick_penalty_points(state.trick)
-        if state.trick.played_set().contains(cards.core.JACK_OF_DIAMONDS) {
+        let w_idx = winner.index()
+        let trick_cards = state.trick.played_set()
+        state.taken_by[w_idx] = state.taken_by[w_idx].union(trick_cards)
+        state.points_taken[w_idx] += trick_penalty_points(state.trick)
+        if trick_cards.contains(cards.core.JACK_OF_DIAMONDS) {
             state.jack_diamond_winner = winner.to_u8()
         }
         state.trick_no += 1
@@ -252,11 +274,21 @@ pub fn HeartsState.hand_scores(state: HeartsState) -> [i16; 4] {
 
 /// Returns the imperfect-information observation legally visible to `seat`.
 pub fn HeartsState.observation(state: HeartsState, seat: cards.core.Seat) -> HeartsView {
+    let empty = cards.core.CardSet.empty()
+    let passed_by_me = empty
+    let passed_to_me = empty
+    if state.pass_dir != .Hold {
+        passed_by_me = state.passed_out[seat.index()]
+        passed_to_me = state.passed_out[pass_sender(state.pass_dir, seat).index()]
+    }
     HeartsView {
         seat,
         hand: state.hands[seat.index()],
-        passed_by_me: state.passed_out[seat.index()],
+        passed_by_me,
+        passed_to_me,
         played: state.played,
+        played_by: state.played_by,
+        taken_by: state.taken_by,
         voids: state.voids,
         penalty_only_trick1: state.penalty_only_trick1,
         hand_sizes: [
@@ -329,15 +361,30 @@ pub fn HeartsState.undetermined_space(
 
 /// Returns a cloned `HeartsState` with the 3 opponents' hands replaced by `opp_hands`
 /// (in clockwise order `[seat.next(), seat.partner(), seat.prev()]`), for mid-game rollouts.
+///
+/// When a pass has already taken place, keeps the cards `seat` passed and received and redraws
+/// the other two passes uniformly from each receiver's 13 post-pass cards in the sampled world.
 pub fn HeartsState.with_opponent_hands(
     state: HeartsState,
     seat: cards.core.Seat,
     opp_hands: [cards.core.CardSet; 3],
+    mut rng: cards.rng.Xoshiro256,
 ) -> HeartsState {
     let next = state.clone()
     next.hands[seat.next().index()] = opp_hands[0]
     next.hands[seat.partner().index()] = opp_hands[1]
     next.hands[seat.prev().index()] = opp_hands[2]
+    if state.pass_dir != .Hold && state.phase != .Passing {
+        let sender_to_me = pass_sender(state.pass_dir, seat)
+        for s in cards.core.ALL_SEATS {
+            if s != seat && s != sender_to_me {
+                let recip = state.pass_dir.recipient(s)
+                let r_idx = recip.index()
+                let pool = next.hands[r_idx].union(next.played_by[r_idx])
+                next.passed_out[s.index()] = random_pass(pool, mut rng)
+            }
+        }
+    }
     next
 }
 

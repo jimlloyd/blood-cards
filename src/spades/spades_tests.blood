@@ -86,7 +86,7 @@ test "spades real-world containment invariant in undetermined_space" {
                 assert unranked[1] == true_opps[1]
                 assert unranked[2] == true_opps[2]
             }
-            let card = heuristic_play(st)
+            let card = heuristic_play(st.observation(st.current_seat()), st.legal_moves())
             st.apply_play(card)?
             step += 1
         }

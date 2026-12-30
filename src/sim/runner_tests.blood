@@ -8,14 +8,14 @@ priv fn near_to(a: f64, b: f64) -> bool {
 priv fn late_hearts(seed: u64) -> cards.hearts.HeartsState {
     let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(seed))
     let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
-    while st.trick_no < 11 { st.apply_play_legal(cards.hearts.heuristic_play(st)) }
+    while st.trick_no < 11 { st.apply_play_legal(cards.hearts.heuristic_play(st.observation(st.current_seat()), st.legal_moves())) }
     st
 }
 
 priv fn early_hearts(seed: u64) -> cards.hearts.HeartsState {
     let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(seed))
     let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
-    while st.trick_no < 3 { st.apply_play_legal(cards.hearts.heuristic_play(st)) }
+    while st.trick_no < 3 { st.apply_play_legal(cards.hearts.heuristic_play(st.observation(st.current_seat()), st.legal_moves())) }
     st
 }
 
@@ -25,7 +25,7 @@ priv fn spades_after(seed: u64, trick_no: u8) -> cards.spades.SpadesState {
     while st.phase == .Bidding {
         st.apply_bid_legal(cards.spades.heuristic_bid(st.hands[st.current_seat().index()]))
     }
-    while st.trick_no < trick_no { st.apply_play_legal(cards.spades.heuristic_play(st)) }
+    while st.trick_no < trick_no { st.apply_play_legal(cards.spades.heuristic_play(st.observation(st.current_seat()), st.legal_moves())) }
     st
 }
 

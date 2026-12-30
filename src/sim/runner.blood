@@ -370,8 +370,9 @@ priv fn run_hearts_rollout_chunk(c: HeartsRolloutChunk) -> MoveStatsAcc {
             let (h, _) = c.space.sample(mut rng)
             h
         }
-        let world_base = c.state.with_opponent_hands(c.seat, opp_hands)
         let world_seed: u64 = rng.next_u64()
+        let pass_rng = cards.rng.Xoshiro256.from_stream(world_seed, 1)
+        let world_base = c.state.with_opponent_hands(c.seat, opp_hands, mut pass_rng)
 
         // Common Random Numbers: evaluate every legal move on the exact same world
         for m_idx in 0..c.num_legal.to_u64() {
