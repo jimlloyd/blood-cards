@@ -43,7 +43,7 @@ priv fn usage_text() -> str {
       --mode hand|match            Single hands or full matches (default: hand)
       --trials N                   Number of hands/matches to simulate (default: 10000)
       --seed S                     64-bit master RNG seed (default: 42)
-      --chunks C                   Parallel chunk count, 0 = auto (default: 0)
+      --chunks C                   Parallel chunk count, 0 = 64 (default: 0)
       --policy random|heuristic    Player policy (default: heuristic)
       --deal-mode indexed|fast     U128 indexed unrank or Fisher-Yates (default: indexed)
       --deal-id <U128>             Unrank and inspect a single 128-bit deal ID

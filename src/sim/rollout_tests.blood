@@ -1,0 +1,145 @@
+namespace cards.sim
+
+priv fn hearts_at(seed: u64, trick_no: u8) -> cards.hearts.HeartsState {
+    let rng = cards.rng.Xoshiro256.from_seed(seed)
+    let deal = cards.deal.Deal4.random_fast(mut rng)
+    let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+    while st.trick_no < trick_no {
+        st.apply_play_legal(cards.hearts.heuristic_play(st))
+    }
+    st
+}
+
+priv fn spades_at(seed: u64, trick_no: u8) -> cards.spades.SpadesState {
+    let rng = cards.rng.Xoshiro256.from_seed(seed)
+    let deal = cards.deal.Deal4.random_fast(mut rng)
+    let st = cards.spades.SpadesState.from_deal(deal, .North, cards.spades.SpadesRules.standard())
+    while st.phase == .Bidding {
+        st.apply_bid_legal(cards.spades.heuristic_bid(st.hands[st.current_seat().index()]))
+    }
+    while st.trick_no < trick_no {
+        st.apply_play_legal(cards.spades.heuristic_play(st))
+    }
+    st
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    a - b < 1e-9 && b - a < 1e-9
+}
+
+test "results do not depend on the number of threads, with the default chunks" {
+    let cfg = SimConfig { trials: 2000, master_seed: 7, policy: .Random }
+    let hearts = cards.hearts.HeartsRules.standard()
+    let spades = cards.spades.SpadesRules.standard()
+    let h1 = provide { std.tasks.Tasks.Deterministic } { simulate_hearts_hands(cfg, hearts, .Hold) }
+    let h2 = provide { std.tasks.PoolTasks } { simulate_hearts_hands(cfg, hearts, .Hold) }
+    assert h1 == h2
+    let s1 = provide { std.tasks.Tasks.Deterministic } { simulate_spades_hands(cfg, spades) }
+    let s2 = provide { std.tasks.PoolTasks } { simulate_spades_hands(cfg, spades) }
+    assert s1 == s2
+}
+
+test "each chunk plays different deals" {
+    let cfg = SimConfig { trials: 8, master_seed: 7, chunks: 8, policy: .Heuristic }
+    let st = provide { std.tasks.PoolTasks } {
+        simulate_hearts_hands(cfg, cards.hearts.HeartsRules.standard(), .Hold)
+    }
+    assert st.seat_scores[0].variance() + st.seat_scores[1].variance() > 0.0
+}
+
+test "random players late in a hand use the whole budget, every arrangement equally" {
+    for seed in 1..9u64 {
+        let st = hearts_at(seed, 11)
+        let r = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(st, 5000, 1, 4, .Random) }
+        assert r.exhaustive
+        let n = r.space_size.low_u64()
+        assert r.worlds_evaluated <= 5000 && r.worlds_evaluated + n > 5000
+        assert r.worlds_evaluated % n == 0
+        let sp = spades_at(seed, 11)
+        let q = provide { std.tasks.PoolTasks } { evaluate_spades_moves(sp, 5000, 1, 4, .Random) }
+        let k = q.space_size.low_u64()
+        assert q.worlds_evaluated <= 5000 && q.worlds_evaluated + k > 5000
+        assert q.worlds_evaluated % k == 0
+    }
+}
+
+test "late Hearts rollouts equal playing every arrangement one by one, and pick the lowest" {
+    let choices: u64 = 0
+    for seed in 1..13u64 {
+        let st = hearts_at(seed, 10)
+        let me = st.current_seat()
+        let space = st.undetermined_space(me)
+        let r = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(st, 5000, 1, 7, .Heuristic) }
+        assert r.exhaustive && r.worlds_evaluated == space.count_u64()
+        let best: f64 = 1000.0
+        for mv in r.moves {
+            let sum: f64 = 0.0
+            for id in 0..space.count_u64() {
+                let world = st.with_opponent_hands(me, space.unrank(uint.U128.from_u64(id))?)
+                world.apply_play(mv.card)?
+                let scores = cards.hearts.play_hand_heuristic(mut world)
+                sum = sum + scores[me.index()].to_f64()
+            }
+            let mean: f64 = sum / space.count_u64().to_f64()
+            assert near(mean, mv.mean_score)
+            if mean < best - 1e-9 { best = mean }
+        }
+        for mv in r.moves {
+            if mv.card == r.best_card { assert near(mv.mean_score, best) }
+            if mv.mean_score > best + 1e-9 { choices += 1 }
+        }
+    }
+    assert choices > 0
+}
+
+test "late Spades rollouts equal playing every arrangement one by one, and pick the highest" {
+    let choices: u64 = 0
+    for seed in 1..13u64 {
+        let st = spades_at(seed, 10)
+        let me = st.current_seat()
+        let space = st.undetermined_space(me)
+        let r = provide { std.tasks.PoolTasks } { evaluate_spades_moves(st, 5000, 1, 7, .Heuristic) }
+        assert r.exhaustive && r.worlds_evaluated == space.count_u64()
+        let best: f64 = -10000.0
+        for mv in r.moves {
+            let sum: f64 = 0.0
+            for id in 0..space.count_u64() {
+                let world = st.with_opponent_hands(me, space.unrank(uint.U128.from_u64(id))?)
+                world.apply_play(mv.card)?
+                let res = cards.spades.play_hand_heuristic(mut world)
+                sum = sum + res[me.team().to_u64()].score_delta.to_f64()
+            }
+            let mean: f64 = sum / space.count_u64().to_f64()
+            assert near(mean, mv.mean_score)
+            if mean > best + 1e-9 { best = mean }
+        }
+        for mv in r.moves {
+            if mv.card == r.best_card { assert near(mv.mean_score, best) }
+            if mv.mean_score < best - 1e-9 { choices += 1 }
+        }
+    }
+    assert choices > 0
+}
+
+test "a rollout never uses the real hidden hands" {
+    let rng = cards.rng.Xoshiro256.from_seed(77)
+    for seed in 1..9u64 {
+        let h = hearts_at(seed, 3)
+        let hs = h.current_seat()
+        let (other, _) = h.undetermined_space(hs).sample(mut rng)
+        let h2 = h.with_opponent_hands(hs, other)
+        assert h2 != h
+        let a = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(h, 64, 9, 4, .Heuristic) }
+        let b = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(h2, 64, 9, 4, .Heuristic) }
+        assert a == b
+
+        let s = spades_at(seed, 3)
+        let ss = s.current_seat()
+        let (swap, _) = s.undetermined_space(ss).sample(mut rng)
+        let c = provide { std.tasks.PoolTasks } { evaluate_spades_moves(s, 64, 9, 4, .Heuristic) }
+        let d = provide { std.tasks.PoolTasks } {
+            evaluate_spades_moves(s.with_opponent_hands(ss, swap), 64, 9, 4, .Heuristic)
+        }
+        assert c == d
+    }
+}

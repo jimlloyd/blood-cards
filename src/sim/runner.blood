@@ -18,27 +18,25 @@ pub enum DealMode {
     FastShuffle
 }
 
+/// Chunk count when none is given. Fixed, so results don't depend on the machine's thread count.
+pub const DEFAULT_CHUNKS: u64 = 64
+
 /// Configuration for parallel batch Monte Carlo simulations.
 @derive(Copy, Eq, Show)
 pub struct SimConfig {
     pub trials: u64 = 10_000
     pub master_seed: u64 = 42
-    /// Number of deterministic parallel chunks (0 = auto based on `Tasks.width()`).
+    /// Number of deterministic parallel chunks (0 = `DEFAULT_CHUNKS`).
     pub chunks: u64 = 0
     pub policy: PolicyKind = .Heuristic
     pub deal_mode: DealMode = .IndexedU128
 }
 
-priv fn effective_chunks(requested: u64, trials: u64) -> u64 needs { std.tasks.Tasks } {
+priv fn effective_chunks(requested: u64, trials: u64) -> u64 {
     if trials == 0 {
         return 0
     }
-    let target: u64 = if requested > 0 {
-        requested
-    } else {
-        let w = std.tasks.Tasks.width()
-        if w == 0 { 1 } else { w * 4 }
-    }
+    let target: u64 = if requested > 0 { requested } else { DEFAULT_CHUNKS }
     if target > trials { trials } else { target }
 }
 
@@ -131,7 +129,7 @@ priv fn build_hearts_chunks(
     rules: cards.hearts.HeartsRules,
     pass_dir: cards.hearts.PassDirection,
     is_match: bool,
-) -> Vec<HeartsChunk> needs { std.tasks.Tasks } {
+) -> Vec<HeartsChunk> {
     let n_chunks = effective_chunks(config.chunks, config.trials)
     let out: Vec<HeartsChunk> = Vec.with_capacity(n_chunks)
     if n_chunks == 0 {
@@ -260,7 +258,7 @@ priv fn build_spades_chunks(
     config: SimConfig,
     rules: cards.spades.SpadesRules,
     is_match: bool,
-) -> Vec<SpadesChunk> needs { std.tasks.Tasks } {
+) -> Vec<SpadesChunk> {
     let n_chunks = effective_chunks(config.chunks, config.trials)
     let out: Vec<SpadesChunk> = Vec.with_capacity(n_chunks)
     if n_chunks == 0 {
@@ -311,6 +309,18 @@ pub fn simulate_spades_matches(
     total
 }
 
+/// Worlds to play, never more than `budget`. When every arrangement fits, each is played equally
+/// often: once when play is fixed by the cards, and as often as the budget allows when it is random.
+priv fn rollout_worlds(d_sub: u64, budget: u64, policy: PolicyKind) -> u64 {
+    if d_sub > budget {
+        return budget
+    }
+    match policy {
+        .Heuristic => d_sub
+        .Random => budget / d_sub * d_sub
+    }
+}
+
 /// Evaluation summary for a single candidate legal move in a mid-game rollout.
 @derive(Copy, Eq, Show)
 pub struct MoveEval {
@@ -355,7 +365,7 @@ priv fn run_hearts_rollout_chunk(c: HeartsRolloutChunk) -> MoveStatsAcc {
 
     for w in 0..c.count {
         let opp_hands: [cards.core.CardSet; 3] = if c.exhaustive {
-            c.space.unrank_u64_unchecked(c.start_id + w)
+            c.space.unrank_u64_unchecked((c.start_id + w) % c.space.count_u64())
         } else {
             let (h, _) = c.space.sample(mut rng)
             h
@@ -383,10 +393,11 @@ priv fn run_hearts_rollout_chunk(c: HeartsRolloutChunk) -> MoveStatsAcc {
 
 /// Evaluates all legal moves for the active seat in a mid-game Hearts state.
 ///
-/// Builds the exact `UndeterminedSpace` (`0..D_sub-1`). When `D_sub <= rollout_budget`,
-/// switches automatically to **exact exhaustive evaluation** over all `D_sub` worlds;
-/// otherwise runs `rollout_budget` zero-rejection uniform samples using Common Random Numbers
-/// in parallel via `std.tasks.par_map`. Best move minimizes expected Hearts score.
+/// Builds the exact `UndeterminedSpace` (`0..D_sub-1`). When `D_sub <= rollout_budget`, plays
+/// every one of the `D_sub` worlds equally often: once with the Heuristic policy, which makes the
+/// result exact, and as often as the budget allows with the Random policy, whose result stays an
+/// estimate. Otherwise runs `rollout_budget` zero-rejection uniform samples. Uses Common Random
+/// Numbers, in parallel via `std.tasks.par_map`. Best move minimizes expected Hearts score.
 pub fn evaluate_hearts_moves(
     state: cards.hearts.HeartsState,
     rollout_budget: u64,
@@ -418,7 +429,7 @@ pub fn evaluate_hearts_moves(
     }
 
     let exhaustive: bool = d_sub <= rollout_budget
-    let worlds: u64 = if exhaustive { d_sub } else { rollout_budget }
+    let worlds: u64 = rollout_worlds(d_sub, rollout_budget, policy)
     let n_chunks = effective_chunks(chunks_req, worlds)
 
     let jobs: Vec<HeartsRolloutChunk> = Vec.with_capacity(n_chunks)
@@ -499,7 +510,7 @@ priv fn run_spades_rollout_chunk(c: SpadesRolloutChunk) -> MoveStatsAcc {
 
     for w in 0..c.count {
         let opp_hands: [cards.core.CardSet; 3] = if c.exhaustive {
-            c.space.unrank_u64_unchecked(c.start_id + w)
+            c.space.unrank_u64_unchecked((c.start_id + w) % c.space.count_u64())
         } else {
             let (h, _) = c.space.sample(mut rng)
             h
@@ -526,7 +537,7 @@ priv fn run_spades_rollout_chunk(c: SpadesRolloutChunk) -> MoveStatsAcc {
 
 /// Evaluates all legal moves for the active seat in a mid-game Spades state.
 ///
-/// Uses `UndeterminedSpace` with automatic exhaustive enumeration when `D_sub <= rollout_budget`.
+/// Plays every world when `D_sub <= rollout_budget`, as `evaluate_hearts_moves` does.
 /// Best move maximizes expected team score delta.
 pub fn evaluate_spades_moves(
     state: cards.spades.SpadesState,
@@ -559,7 +570,7 @@ pub fn evaluate_spades_moves(
     }
 
     let exhaustive: bool = d_sub <= rollout_budget
-    let worlds: u64 = if exhaustive { d_sub } else { rollout_budget }
+    let worlds: u64 = rollout_worlds(d_sub, rollout_budget, policy)
     let n_chunks = effective_chunks(chunks_req, worlds)
 
     let jobs: Vec<SpadesRolloutChunk> = Vec.with_capacity(n_chunks)
