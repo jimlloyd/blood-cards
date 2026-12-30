@@ -1,0 +1,123 @@
+namespace cards.sim
+
+/// Welford's online mean and variance accumulator with exact parallel merge (Chan's algorithm).
+@derive(Copy, Eq, Show)
+pub struct OnlineStats {
+    pub count: u64 = 0
+    pub mean: f64 = 0.0
+    pub m2: f64 = 0.0
+}
+
+/// Returns an empty OnlineStats accumulator.
+pub fn OnlineStats.new() -> OnlineStats {
+    OnlineStats {}
+}
+
+/// Adds a single observation `x` to the accumulator.
+pub fn OnlineStats.add(mut s: OnlineStats, x: f64) {
+    s.count += 1
+    let delta: f64 = x - s.mean
+    s.mean = s.mean + delta / s.count.to_f64()
+    let delta2: f64 = x - s.mean
+    s.m2 = s.m2 + delta * delta2
+}
+
+/// Merges two independent accumulators exactly (Chan's parallel variance formula).
+pub fn OnlineStats.merge(a: OnlineStats, b: OnlineStats) -> OnlineStats {
+    if a.count == 0 {
+        return b
+    }
+    if b.count == 0 {
+        return a
+    }
+    let total: u64 = a.count + b.count
+    let na: f64 = a.count.to_f64()
+    let nb: f64 = b.count.to_f64()
+    let nt: f64 = total.to_f64()
+    let delta: f64 = b.mean - a.mean
+    let mean: f64 = a.mean + delta * (nb / nt)
+    let m2: f64 = a.m2 + b.m2 + delta * delta * (na * nb / nt)
+    OnlineStats { count: total, mean, m2 }
+}
+
+/// Returns the sample variance (`0.0` when `count < 2`).
+pub fn OnlineStats.variance(s: OnlineStats) -> f64 {
+    if s.count < 2 {
+        return 0.0
+    }
+    s.m2 / (s.count - 1).to_f64()
+}
+
+/// Aggregate statistics for batch Hearts Monte Carlo simulations.
+@derive(Eq, Show)
+pub struct HeartsSimStats {
+    pub games_played: u64 = 0
+    pub hands_played: u64 = 0
+    pub seat_scores: [OnlineStats; 4] = [OnlineStats {}; 4]
+    pub seat_wins: [u64; 4] = [0; 4]
+    pub moon_shoots: u64 = 0
+}
+
+/// Returns an empty HeartsSimStats accumulator.
+pub fn HeartsSimStats.new() -> HeartsSimStats {
+    HeartsSimStats {}
+}
+
+/// Merges two HeartsSimStats accumulators.
+pub fn HeartsSimStats.merge(a: HeartsSimStats, b: HeartsSimStats) -> HeartsSimStats {
+    HeartsSimStats {
+        games_played: a.games_played + b.games_played,
+        hands_played: a.hands_played + b.hands_played,
+        seat_scores: [
+            OnlineStats.merge(a.seat_scores[0], b.seat_scores[0]),
+            OnlineStats.merge(a.seat_scores[1], b.seat_scores[1]),
+            OnlineStats.merge(a.seat_scores[2], b.seat_scores[2]),
+            OnlineStats.merge(a.seat_scores[3], b.seat_scores[3]),
+        ],
+        seat_wins: [
+            a.seat_wins[0] + b.seat_wins[0],
+            a.seat_wins[1] + b.seat_wins[1],
+            a.seat_wins[2] + b.seat_wins[2],
+            a.seat_wins[3] + b.seat_wins[3],
+        ],
+        moon_shoots: a.moon_shoots + b.moon_shoots,
+    }
+}
+
+/// Aggregate statistics for batch Spades Monte Carlo simulations.
+@derive(Eq, Show)
+pub struct SpadesSimStats {
+    pub games_played: u64 = 0
+    pub hands_played: u64 = 0
+    pub team_scores: [OnlineStats; 2] = [OnlineStats {}; 2]
+    pub team_wins: [u64; 2] = [0; 2]
+    pub nils_made: u64 = 0
+    pub nils_failed: u64 = 0
+    pub contracts_set: u64 = 0
+    pub total_bags: u64 = 0
+}
+
+/// Returns an empty SpadesSimStats accumulator.
+pub fn SpadesSimStats.new() -> SpadesSimStats {
+    SpadesSimStats {}
+}
+
+/// Merges two SpadesSimStats accumulators.
+pub fn SpadesSimStats.merge(a: SpadesSimStats, b: SpadesSimStats) -> SpadesSimStats {
+    SpadesSimStats {
+        games_played: a.games_played + b.games_played,
+        hands_played: a.hands_played + b.hands_played,
+        team_scores: [
+            OnlineStats.merge(a.team_scores[0], b.team_scores[0]),
+            OnlineStats.merge(a.team_scores[1], b.team_scores[1]),
+        ],
+        team_wins: [
+            a.team_wins[0] + b.team_wins[0],
+            a.team_wins[1] + b.team_wins[1],
+        ],
+        nils_made: a.nils_made + b.nils_made,
+        nils_failed: a.nils_failed + b.nils_failed,
+        contracts_set: a.contracts_set + b.contracts_set,
+        total_bags: a.total_bags + b.total_bags,
+    }
+}

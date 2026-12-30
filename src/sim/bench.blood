@@ -1,0 +1,110 @@
+namespace cards.sim
+
+/// Benchmarks mixed-radix U128 unranking of 4x13 deals.
+pub fn bench_deal4_unrank(mut b: std.perf.Bencher) -> u64 {
+    let rng = cards.rng.Xoshiro256.from_seed(1)
+    let id = rng.below_u128(cards.deal.deals_4x13())
+    let acc: u64 = 0
+    while b.step() {
+        let deal = cards.deal.Deal4.unrank_unchecked(id)
+        acc = acc.wrapping_add(deal.hands[0].bits())
+    }
+    acc
+}
+
+/// Benchmarks mixed-radix U128 ranking of 4x13 deals.
+pub fn bench_deal4_rank(mut b: std.perf.Bencher) -> u64 {
+    let rng = cards.rng.Xoshiro256.from_seed(2)
+    let deal = cards.deal.Deal4.random_fast(mut rng)
+    let acc: u64 = 0
+    while b.step() {
+        let id = cards.deal.Deal4.rank(deal) ?? uint.U128.zero()
+        acc = acc.wrapping_add(id.low_u64())
+    }
+    acc
+}
+
+/// Benchmarks unbiased random 4x13 deal generation with exact U128 IDs.
+pub fn bench_deal4_random_with_id(mut b: std.perf.Bencher) -> u64 {
+    let rng = cards.rng.Xoshiro256.from_seed(3)
+    let acc: u64 = 0
+    while b.step() {
+        let (deal, id) = cards.deal.Deal4.random_with_id(mut rng)
+        acc = acc.wrapping_add(deal.hands[0].bits() ^ id.low_u64())
+    }
+    acc
+}
+
+/// Benchmarks direct stack-allocated Fisher-Yates 4x13 dealing.
+pub fn bench_deal4_random_fast(mut b: std.perf.Bencher) -> u64 {
+    let rng = cards.rng.Xoshiro256.from_seed(4)
+    let acc: u64 = 0
+    while b.step() {
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        acc = acc.wrapping_add(deal.hands[0].bits())
+    }
+    acc
+}
+
+/// Benchmarks UndeterminedSpace DP construction and zero-rejection sampling.
+pub fn bench_undetermined_build_and_sample(mut b: std.perf.Bencher) -> u64 {
+    let rng = cards.rng.Xoshiro256.from_seed(5)
+    let my_hand = cards.core.CardSet.of_suit(.Clubs)
+    let u39 = my_hand.complement()
+    let empty = cards.core.CardSet.empty()
+    let no_diamonds = u39.difference(cards.core.CardSet.of_suit(.Diamonds))
+    let acc: u64 = 0
+    while b.step() {
+        let space = cards.deal.UndeterminedSpace.build(
+            u39,
+            [empty, empty, empty],
+            [13, 13, 13],
+            [no_diamonds, u39, u39],
+        )
+        let (opps, _) = space.sample(mut rng)
+        acc = acc.wrapping_add(opps[0].bits())
+    }
+    acc
+}
+
+/// Benchmarks full 13-trick Hearts hand simulation with uniform random play.
+pub fn bench_hearts_hand_random(mut b: std.perf.Bencher) -> u64 {
+    let rng = cards.rng.Xoshiro256.from_seed(6)
+    let rules = cards.hearts.HeartsRules.standard()
+    let acc: u64 = 0
+    while b.step() {
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        let st = cards.hearts.HeartsState.single_hand(deal, rules)
+        let scores = cards.hearts.play_hand_random(mut st, mut rng)
+        acc = acc.wrapping_add(scores[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks full 13-trick Hearts hand simulation with heuristic play.
+pub fn bench_hearts_hand_heuristic(mut b: std.perf.Bencher) -> u64 {
+    let rng = cards.rng.Xoshiro256.from_seed(7)
+    let rules = cards.hearts.HeartsRules.standard()
+    let acc: u64 = 0
+    while b.step() {
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        let st = cards.hearts.HeartsState.single_hand(deal, rules)
+        let scores = cards.hearts.play_hand_heuristic(mut st)
+        acc = acc.wrapping_add(scores[0].to_u64())
+    }
+    acc
+}
+
+/// Benchmarks full 13-trick Spades hand simulation with heuristic bidding and play.
+pub fn bench_spades_hand_heuristic(mut b: std.perf.Bencher) -> u64 {
+    let rng = cards.rng.Xoshiro256.from_seed(8)
+    let rules = cards.spades.SpadesRules.standard()
+    let acc: u64 = 0
+    while b.step() {
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        let st = cards.spades.SpadesState.from_deal(deal, .North, rules)
+        let res = cards.spades.play_hand_heuristic(mut st)
+        acc = acc.wrapping_add(res[0].score_delta.to_u64())
+    }
+    acc
+}
