@@ -6,6 +6,8 @@ pub struct SpadesView {
     pub seat: cards.core.Seat
     pub hand: cards.core.CardSet
     pub played: cards.core.CardSet
+    pub played_by: [cards.core.CardSet; 4]
+    pub taken_by: [cards.core.CardSet; 4]
     pub voids: [u8; 4]
     pub hand_sizes: [u8; 4]
     pub trick: cards.trick.Trick
@@ -26,6 +28,8 @@ pub struct SpadesView {
 pub struct SpadesState {
     pub hands: [cards.core.CardSet; 4]
     pub played: cards.core.CardSet
+    pub played_by: [cards.core.CardSet; 4]
+    pub taken_by: [cards.core.CardSet; 4]
     pub voids: [u8; 4]
     pub trick: cards.trick.Trick
     pub bids: [SpadesBid; 4]
@@ -45,10 +49,13 @@ pub fn SpadesState.from_deal(
     dealer: cards.core.Seat,
     rules: SpadesRules,
 ) -> SpadesState {
+    let empty = cards.core.CardSet.empty()
     let first_actor = dealer.next()
     SpadesState {
         hands: deal.hands,
-        played: cards.core.CardSet.empty(),
+        played: empty,
+        played_by: [empty; 4],
+        taken_by: [empty; 4],
         voids: [0; 4],
         trick: cards.trick.Trick.new(first_actor),
         bids: [.Normal(0); 4],
@@ -148,11 +155,14 @@ pub fn SpadesState.apply_play_legal(mut state: SpadesState, card: cards.core.Car
 
     state.hands[s_idx].remove(card)
     state.played.insert(card)
+    state.played_by[s_idx].insert(card)
     let _ = state.trick.play_with_trump(card, .Spades)
 
     if state.trick.is_complete() {
         let winner = state.trick.winning_seat
-        state.tricks_won[winner.index()] += 1
+        let w_idx = winner.index()
+        state.taken_by[w_idx] = state.taken_by[w_idx].union(state.trick.played_set())
+        state.tricks_won[w_idx] += 1
         state.trick_no += 1
         if state.trick_no >= 13 {
             state.phase = .HandOver
@@ -285,6 +295,8 @@ pub fn SpadesState.observation(state: SpadesState, seat: cards.core.Seat) -> Spa
         seat,
         hand: state.hands[seat.index()],
         played: state.played,
+        played_by: state.played_by,
+        taken_by: state.taken_by,
         voids: state.voids,
         hand_sizes: [
             state.hands[0].len(),

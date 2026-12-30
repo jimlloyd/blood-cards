@@ -44,9 +44,8 @@ pub fn heuristic_bid(hand: cards.core.CardSet) -> SpadesBid {
     .Normal(est)
 }
 
-/// Picks a uniformly random legal card for the active seat (zero heap allocations).
-pub fn random_play(state: SpadesState, mut rng: cards.rng.Xoshiro256) -> cards.core.Card {
-    let legal = state.legal_moves()
+/// Picks a uniformly random legal card from `legal` (zero heap allocations).
+pub fn random_play(legal: cards.core.CardSet, mut rng: cards.rng.Xoshiro256) -> cards.core.Card {
     let k: u8 = rng.below_u64(legal.len().to_u64()).to_u8()
     legal.nth_card(k) ?? cards.core.TWO_OF_CLUBS
 }
@@ -74,16 +73,15 @@ priv fn highest_rank_card(set: cards.core.CardSet) -> cards.core.Card {
 }
 
 /// Fast zero-allocation Nil-aware heuristic Spades play policy.
-pub fn heuristic_play(state: SpadesState) -> cards.core.Card {
-    let legal = state.legal_moves()
+pub fn heuristic_play(view: SpadesView, legal: cards.core.CardSet) -> cards.core.Card {
     if legal.len() == 1 {
         return legal.lowest() ?? cards.core.TWO_OF_CLUBS
     }
-    let seat = state.current_seat()
-    let is_nil = state.bids[seat.index()].is_nil()
+    let seat = view.seat
+    let is_nil = view.bids[seat.index()].is_nil()
 
     // Leading
-    if state.trick.is_empty() {
+    if view.trick.is_empty() {
         if is_nil {
             return lowest_rank_card(legal)
         }
@@ -94,10 +92,10 @@ pub fn heuristic_play(state: SpadesState) -> cards.core.Card {
         return highest_rank_card(legal)
     }
 
-    let lead_suit = state.trick.lead_suit
+    let lead_suit = view.trick.lead_suit
     let in_suit = legal.cards_of_suit(lead_suit)
-    let win_card = state.trick.current_winner_card() ?? cards.core.TWO_OF_CLUBS
-    let partner_winning = state.trick.winning_seat == seat.partner()
+    let win_card = view.trick.current_winner_card() ?? cards.core.TWO_OF_CLUBS
+    let partner_winning = view.trick.winning_seat == seat.partner()
 
     // Nil player always tries to lose the trick safely
     if is_nil {
@@ -165,7 +163,7 @@ pub fn play_hand_random(mut state: SpadesState, mut rng: cards.rng.Xoshiro256) -
         state.apply_bid_legal(bid)
     }
     while state.phase == .Playing {
-        let card = random_play(state, mut rng)
+        let card = random_play(state.legal_moves(), mut rng)
         state.apply_play_legal(card)
     }
     state.hand_result()
@@ -179,7 +177,8 @@ pub fn play_hand_heuristic(mut state: SpadesState) -> [TeamHandResult; 2] {
         state.apply_bid_legal(bid)
     }
     while state.phase == .Playing {
-        let card = heuristic_play(state)
+        let seat = state.current_seat()
+        let card = heuristic_play(state.observation(seat), state.legal_moves())
         state.apply_play_legal(card)
     }
     state.hand_result()

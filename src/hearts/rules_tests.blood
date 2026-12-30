@@ -28,7 +28,7 @@ test "every seat to act, at every play, has the real hands among its possible on
         while state.phase == .Playing {
             assert holds_truth(state, state.current_seat())
             checked += 1
-            let card = random_play(state, mut rng)
+            let card = random_play(state.legal_moves(), mut rng)
             state.apply_play(card)?
         }
     }
@@ -64,7 +64,7 @@ test "legal moves: follow suit, hearts shut until broken, no points on trick one
             } else {
                 assert legal == hand
             }
-            let card = random_play(state, mut rng)
+            let card = random_play(legal, mut rng)
             state.apply_play(card)?
         }
     }

@@ -1,0 +1,86 @@
+namespace cards.hearts
+
+const DIRECTIONS: [PassDirection; 4] = [.Left, .Right, .Across, .Hold]
+
+priv fn started(dir: PassDirection, mut rng: cards.rng.Xoshiro256) -> HeartsState {
+    let state = HeartsState.from_deal(cards.deal.Deal4.random_fast(mut rng), dir, HeartsRules.standard())
+    if state.phase == .Passing {
+        state.apply_passes_legal([
+            random_pass(state.hands[0], mut rng),
+            random_pass(state.hands[1], mut rng),
+            random_pass(state.hands[2], mut rng),
+            random_pass(state.hands[3], mut rng),
+        ])
+    }
+    state
+}
+
+test "view: who played each card and who took it" {
+    let rng = cards.rng.Xoshiro256.from_seed(71)
+    for _ in 0..20u64 {
+        let state = started(.Hold, mut rng)
+        let empty = cards.core.CardSet.empty()
+        let played: [cards.core.CardSet; 4] = [empty; 4]
+        let taken: [cards.core.CardSet; 4] = [empty; 4]
+        while state.phase == .Playing {
+            let seat = state.current_seat()
+            let trick = state.trick
+            let card = random_play(state.legal_moves(), mut rng)
+            state.apply_play(card)?
+            let _ = trick.play_no_trump(card)
+            played[seat.index()].insert(card)
+            if trick.is_complete() {
+                let w = trick.winning_seat.index()
+                taken[w] = taken[w].union(trick.played_set())
+            }
+            for s in cards.core.ALL_SEATS {
+                let view = state.observation(s)
+                assert view.played_by == played
+                assert view.taken_by == taken
+            }
+        }
+    }
+}
+
+test "view: the cards a player passed and was passed" {
+    let rng = cards.rng.Xoshiro256.from_seed(72)
+    for dir in DIRECTIONS {
+        let state = started(dir, mut rng)
+        for s in cards.core.ALL_SEATS {
+            let view = state.observation(s)
+            if dir == .Hold {
+                assert view.passed_by_me.is_empty() && view.passed_to_me.is_empty()
+            } else {
+                assert view.passed_by_me.len() == 3 && view.passed_to_me.len() == 3
+                assert view.passed_to_me.is_subset_of(view.hand)
+                assert state.observation(dir.recipient(s)).passed_to_me == view.passed_by_me
+            }
+        }
+    }
+}
+
+test "a sampled world looks the same to the player choosing, and makes sense to the others" {
+    let rng = cards.rng.Xoshiro256.from_seed(73)
+    for dir in DIRECTIONS {
+        for _ in 0..10u64 {
+            let state = started(dir, mut rng)
+            while state.phase == .Playing {
+                let me = state.current_seat()
+                let (hands, _) = state.undetermined_space(me).sample(mut rng)
+                let world = state.with_opponent_hands(me, hands, mut rng)
+                assert world.observation(me) == state.observation(me)
+                assert heuristic_play(world.observation(me), world.legal_moves())
+                    == heuristic_play(state.observation(me), state.legal_moves())
+                for s in cards.core.ALL_SEATS {
+                    let others: [cards.core.CardSet; 3] = [
+                        world.hands[s.next().index()],
+                        world.hands[s.partner().index()],
+                        world.hands[s.prev().index()],
+                    ]
+                    assert (try world.undetermined_space(s).rank(others)).is_ok()
+                }
+                state.apply_play(random_play(state.legal_moves(), mut rng))?
+            }
+        }
+    }
+}

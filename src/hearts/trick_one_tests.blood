@@ -28,7 +28,7 @@ test "points go to the seat that wins the trick, not the one that led" {
             let points: u8 = 0
             for k in 0..4u8 {
                 let seat = state.current_seat()
-                let card = random_play(state, mut rng)
+                let card = random_play(state.legal_moves(), mut rng)
                 state.apply_play(card)?
                 points += if card == cards.core.QUEEN_OF_SPADES { 13 } else if card.suit() == .Hearts { 1 } else { 0 }
                 if k == 0 || (card.suit() == best.suit() && card.rank() > best.rank()) {

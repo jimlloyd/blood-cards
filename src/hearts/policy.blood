@@ -14,9 +14,8 @@ pub fn random_pass(hand: cards.core.CardSet, mut rng: cards.rng.Xoshiro256) -> c
     chosen
 }
 
-/// Selects a uniformly random legal card for the current seat (zero heap allocations).
-pub fn random_play(state: HeartsState, mut rng: cards.rng.Xoshiro256) -> cards.core.Card {
-    let legal = state.legal_moves()
+/// Selects a uniformly random legal card from `legal` (zero heap allocations).
+pub fn random_play(legal: cards.core.CardSet, mut rng: cards.rng.Xoshiro256) -> cards.core.Card {
     let k: u8 = rng.below_u64(legal.len().to_u64()).to_u8()
     legal.nth_card(k) ?? cards.core.TWO_OF_CLUBS
 }
@@ -80,14 +79,13 @@ priv fn highest_rank_card(set: cards.core.CardSet) -> cards.core.Card {
 }
 
 /// Fast zero-allocation rule-based Hearts play policy for realistic Monte Carlo rollouts.
-pub fn heuristic_play(state: HeartsState) -> cards.core.Card {
-    let legal = state.legal_moves()
+pub fn heuristic_play(view: HeartsView, legal: cards.core.CardSet) -> cards.core.Card {
     if legal.len() == 1 {
         return legal.lowest() ?? cards.core.TWO_OF_CLUBS
     }
 
     // Leading: lead lowest rank (prefer non-hearts)
-    if state.trick.is_empty() {
+    if view.trick.is_empty() {
         let non_hearts = legal.difference(cards.core.CardSet.of_suit(.Hearts))
         if !non_hearts.is_empty() {
             return lowest_rank_card(non_hearts)
@@ -95,11 +93,11 @@ pub fn heuristic_play(state: HeartsState) -> cards.core.Card {
         return lowest_rank_card(legal)
     }
 
-    let lead_suit = state.trick.lead_suit
+    let lead_suit = view.trick.lead_suit
     let in_suit = legal.cards_of_suit(lead_suit)
     if !in_suit.is_empty() {
         // Following suit: duck under current winning card when possible
-        let win_card = state.trick.current_winner_card() ?? cards.core.TWO_OF_CLUBS
+        let win_card = view.trick.current_winner_card() ?? cards.core.TWO_OF_CLUBS
         let higher = in_suit.higher_than(win_card)
         let lower = in_suit.difference(higher)
         if !lower.is_empty() {
@@ -107,7 +105,7 @@ pub fn heuristic_play(state: HeartsState) -> cards.core.Card {
             return lower.highest() ?? cards.core.TWO_OF_CLUBS
         }
         // Forced to overtake: if last to play and trick has 0 points, play highest to shed danger
-        if state.trick.count == 3 && trick_penalty_points(state.trick) == 0 {
+        if view.trick.count == 3 && trick_penalty_points(view.trick) == 0 {
             let safe = in_suit.without_card(cards.core.QUEEN_OF_SPADES)
             if !safe.is_empty() {
                 return safe.highest() ?? cards.core.TWO_OF_CLUBS
@@ -143,7 +141,7 @@ pub fn play_hand_random(mut state: HeartsState, mut rng: cards.rng.Xoshiro256) -
         state.apply_passes_legal(passes)
     }
     while state.phase == .Playing {
-        let card = random_play(state, mut rng)
+        let card = random_play(state.legal_moves(), mut rng)
         state.apply_play_legal(card)
     }
     state.hand_scores()
@@ -161,7 +159,8 @@ pub fn play_hand_heuristic(mut state: HeartsState) -> [i16; 4] {
         state.apply_passes_legal(passes)
     }
     while state.phase == .Playing {
-        let card = heuristic_play(state)
+        let seat = state.current_seat()
+        let card = heuristic_play(state.observation(seat), state.legal_moves())
         state.apply_play_legal(card)
     }
     state.hand_scores()

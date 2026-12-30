@@ -136,7 +136,7 @@ test "hearts real-world containment invariant across simulated mid-game states" 
                 assert unranked[1] == true_opps[1]
                 assert unranked[2] == true_opps[2]
             }
-            let card = heuristic_play(state)
+            let card = heuristic_play(state.observation(state.current_seat()), state.legal_moves())
             state.apply_play(card)?
             step += 1
         }

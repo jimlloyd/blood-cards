@@ -5,7 +5,7 @@ priv fn hearts_at(seed: u64, trick_no: u8) -> cards.hearts.HeartsState {
     let deal = cards.deal.Deal4.random_fast(mut rng)
     let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
     while st.trick_no < trick_no {
-        st.apply_play_legal(cards.hearts.heuristic_play(st))
+        st.apply_play_legal(cards.hearts.heuristic_play(st.observation(st.current_seat()), st.legal_moves()))
     }
     st
 }
@@ -18,7 +18,7 @@ priv fn spades_at(seed: u64, trick_no: u8) -> cards.spades.SpadesState {
         st.apply_bid_legal(cards.spades.heuristic_bid(st.hands[st.current_seat().index()]))
     }
     while st.trick_no < trick_no {
-        st.apply_play_legal(cards.spades.heuristic_play(st))
+        st.apply_play_legal(cards.spades.heuristic_play(st.observation(st.current_seat()), st.legal_moves()))
     }
     st
 }
@@ -75,7 +75,11 @@ test "late Hearts rollouts equal playing every arrangement one by one, and pick 
         for mv in r.moves {
             let sum: f64 = 0.0
             for id in 0..space.count_u64() {
-                let world = st.with_opponent_hands(me, space.unrank(uint.U128.from_u64(id))?)
+                let world = st.with_opponent_hands(
+                    me,
+                    space.unrank(uint.U128.from_u64(id))?,
+                    mut cards.rng.Xoshiro256.from_seed(id),
+                )
                 world.apply_play(mv.card)?
                 let scores = cards.hearts.play_hand_heuristic(mut world)
                 sum = sum + scores[me.index()].to_f64()
@@ -127,7 +131,7 @@ test "a rollout never uses the real hidden hands" {
         let h = hearts_at(seed, 3)
         let hs = h.current_seat()
         let (other, _) = h.undetermined_space(hs).sample(mut rng)
-        let h2 = h.with_opponent_hands(hs, other)
+        let h2 = h.with_opponent_hands(hs, other, mut rng)
         assert h2 != h
         let a = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(h, 64, 9, 4, .Heuristic) }
         let b = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(h2, 64, 9, 4, .Heuristic) }

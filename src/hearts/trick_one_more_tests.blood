@@ -42,7 +42,7 @@ test "the jack of diamonds counts for the seat that wins its trick" {
         while state.phase == .Playing {
             let trick = state.trick
             let before = state.trick_no
-            let card = random_play(state, mut rng)
+            let card = random_play(state.legal_moves(), mut rng)
             state.apply_play(card)?
             if state.trick_no != before {
                 let _ = trick.play_no_trump(card)
