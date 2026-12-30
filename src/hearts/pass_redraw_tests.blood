@@ -1,0 +1,92 @@
+namespace cards.hearts
+
+// In a sampled world the hidden passes are redrawn evenly, and the known ones kept.
+
+priv fn passed_state(dir: PassDirection, tricks: u8, seed: u64) -> HeartsState {
+    let rng = cards.rng.Xoshiro256.from_seed(seed)
+    let st = HeartsState.from_deal(cards.deal.Deal4.random_fast(mut rng), dir, HeartsRules.standard())
+    st.apply_passes_legal([
+        heuristic_pass(st.hands[0]),
+        heuristic_pass(st.hands[1]),
+        heuristic_pass(st.hands[2]),
+        heuristic_pass(st.hands[3]),
+    ])
+    // Stop part-way through a trick, with cards on the table.
+    while st.trick_no < tricks || st.trick.count < 2 {
+        st.apply_play_legal(st.legal_moves().lowest() ?? cards.core.TWO_OF_CLUBS)
+    }
+    st
+}
+
+test "hidden passes are redrawn from the receiver's 13 cards, all equally likely" {
+    let rng = cards.rng.Xoshiro256.from_seed(81)
+    let dirs: [PassDirection; 3] = [.Left, .Right, .Across]
+    for dir in dirs {
+        for tricks in [0u8, 6] {
+            let st = passed_state(dir, tricks, 82)
+            for me in cards.core.ALL_SEATS {
+                let real: [cards.core.CardSet; 3] = [
+                    st.hands[me.next().index()],
+                    st.hands[me.partner().index()],
+                    st.hands[me.prev().index()],
+                ]
+                let same: [u64; 4] = [0; 4]
+                let seen: [u64; 52] = [0; 52]
+                for _ in 0..2000u64 {
+                    // The real hands, so the real passes would fit.
+                    let world = st.with_opponent_hands(me, real, mut rng)
+                    assert world.hands == st.hands
+                    for from in cards.core.ALL_SEATS {
+                        let to = dir.recipient(from)
+                        let pass = world.passed_out[from.index()]
+                        if from == me || to == me {
+                            assert pass == st.passed_out[from.index()]
+                        } else {
+                            let held = st.hands[to.index()].union(st.played_by[to.index()])
+                            assert held.len() == 13
+                            assert pass.len() == 3 && pass.is_subset_of(held)
+                            if pass == st.passed_out[from.index()] { same[from.index()] += 1 }
+                            let scan = pass
+                            while scan.pop_lowest() is .Some(c) { seen[c.index_u64()] += 1 }
+                        }
+                    }
+                }
+                for from in cards.core.ALL_SEATS {
+                    let to = dir.recipient(from)
+                    if from == me || to == me { continue }
+                    // One time in 286 by luck: about 7 in 2000.
+                    assert same[from.index()] < 30
+                    let scan = st.hands[to.index()].union(st.played_by[to.index()])
+                    // Three cards in 13: about 462 in 2000.
+                    while scan.pop_lowest() is .Some(c) {
+                        assert seen[c.index_u64()] > 340 && seen[c.index_u64()] < 590
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "with no pass, or before it, nothing is drawn and nothing changes" {
+    let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(83))
+    let dirs: [PassDirection; 2] = [.Hold, .Left]
+    for dir in dirs {
+        let st = HeartsState.from_deal(deal, dir, HeartsRules.standard())
+        let rng = cards.rng.Xoshiro256.from_seed(84)
+        let before = rng
+        let world = st.with_opponent_hands(.East, [st.hands[2], st.hands[3], st.hands[0]], mut rng)
+        assert world == st
+        assert rng == before
+    }
+}
+
+test "a trick on the table is played but not yet taken" {
+    let st = passed_state(.Left, 3, 85)
+    let taken: u8 = 0
+    let played: u8 = 0
+    for i in 0..4u64 {
+        taken += st.taken_by[i].len()
+        played += st.played_by[i].len()
+    }
+    assert taken == 12 && played == 14
+}
