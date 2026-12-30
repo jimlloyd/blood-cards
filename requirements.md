@@ -159,9 +159,9 @@ Given a mid-game state where it is a specific player $P$'s turn to play, the lib
 - **A player chooses only from what it can see or infer**:
   - This holds for every policy: the built-in ones, custom strategies, and trained nets.
   - It holds inside rollouts too. The rollout engine deals the hidden cards, but each simulated player chooses from its own `PlayerView` of that sampled world, never from the other hands.
-  - What a simulated player remembers must fit the sampled world. In Hearts, the cards it passed must agree with the hands it is dealt there.
+  - What a simulated player remembers must fit the sampled world. In Hearts, keep the cards the choosing player gave and was given. Redraw every other pass from the hands dealt there, and never reuse the real one, even when it fits.
   - An **oracle** that sees every hand is allowed only for analysis, such as an upper bound on play. It has its own type, so it can't be used as a player in a rollout or to make training data by mistake.
-- **Imperfect-information safety**: `PlayerView` exposes only information legally visible to the acting seat (own hand, current trick, played cards and who played each one, public scores/bids, broken-suit flags, tracked voids, and in Hearts the cards that seat passed), preventing accidental hand leakage.
+- **Imperfect-information safety**: `PlayerView` exposes only information legally visible to the acting seat (own hand, current trick, played cards, who played each one and who took it, public scores/bids, broken-suit flags, tracked voids, and in Hearts the cards that seat passed and was passed), preventing accidental hand leakage.
 
 ### 4.2 Common Game Lifecycle & Replay
 Every trick-taking game module provides a consistent API:
@@ -283,7 +283,7 @@ Every trick-taking game module provides a consistent API:
      4. Using **Common Random Numbers (CRN)**, evaluate every legal move in `legal_moves(state)` across the same sampled/enumerated worlds, with every simulated player choosing from its own `PlayerView` (parallelizable across worlds via `PoolTasks`) and return per-move expected score, win rate, and standard error.
 
 ### 8.3 Built-In Baseline Policies
-- **Uniform Random Policy**: picks uniformly from `legal_moves(state)` via `CardSet.nth_card(rng.below(legal.len()))` — zero allocations.
+- **Uniform Random Policy**: picks uniformly from the legal move mask via `CardSet.nth_card(rng.below(legal.len()))` — zero allocations.
 - **Fast Heuristic Policies**:
   - **Hearts Heuristic**: fast rule-based passing & play policy (dump `Q♠`/high Hearts when void, duck tricks when safe, play low under lead, track moon defense/attempts).
   - **Spades Heuristic**: hand-strength bidding + basic trump/follow-suit play.
@@ -334,7 +334,7 @@ Every trick-taking game module provides a consistent API:
     - Hearts Trick-1 penalty-only discard excludes Clubs, Diamonds, and non-`Q♠` Spades while still allowing `Q♠` and Hearts.
     - Forced broken-suit leads (Hearts & Spades) deduce voids in all 3 other suits.
     - True hidden opponent hands from any real simulated game ALWAYS satisfy `space.rank(actual_opponents)` without error (the real world is ALWAYS inside the subset!).
-- **Hidden-Information Tests**: for every policy, changing the hands a player cannot see, in any way that fits what it knows, never changes its choice. In a sampled world, each player's own `undetermined_space` contains the hands of that world.
+- **Hidden-Information Tests**: for every policy, changing what a player cannot see (the other hands and, in Hearts, the passes it took no part in), in any way that fits what it knows, never changes its choice. In a sampled world, each player's own `undetermined_space` contains the hands of that world.
 - **Hearts & Spades Rules & Edge Cases**:
   - Hearts: `2♣` mandatory lead, Trick 1 no-blood + all-penalty exception, `Q♠` breaking Hearts, forced Hearts lead, Shooting the Moon (both modes), `J♦` variant, 4-hand pass rotation, 26-point conservation, match termination.
   - Spades: bidding, Nil/Blind Nil success & failure, making vs. setting contracts, 10-bag `-100` rollover, trump vs. led-suit resolution, Spades-broken lead restriction, match termination.
