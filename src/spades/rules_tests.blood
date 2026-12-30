@@ -76,12 +76,43 @@ test "match: the tenth bag costs 100, the target ends it exactly, a tie plays on
     assert tied.winner_team().is_none()
 }
 
-test "a player's view and a sampled world put each hand in its own seat" {
-    let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(42))
+test "a player's view shows its own hand, and a sampled world puts each hand in its seat" {
+    let rng = cards.rng.Xoshiro256.from_seed(42)
+    let deal = cards.deal.Deal4.random_fast(mut rng)
+    let other = cards.deal.Deal4.random_fast(mut rng)
     let st = SpadesState.from_deal(deal, .North, SpadesRules.standard())
     for s in cards.core.ALL_SEATS {
         assert st.observation(s).hand == deal.hand(s)
-        let same = st.with_opponent_hands(s, [deal.hand(s.next()), deal.hand(s.partner()), deal.hand(s.prev())])
-        assert same == st
+        let world = st.with_opponent_hands(s, [other.hand(s.next()), other.hand(s.partner()), other.hand(s.prev())])
+        for q in cards.core.ALL_SEATS {
+            assert world.hands[q.index()] == (if q == s { deal.hand(q) } else { other.hand(q) })
+        }
     }
+}
+
+test "scoring: Nil and Blind Nil count the same for either partner" {
+    let st = SpadesState.from_deal(suits_deal(), .North, SpadesRules.standard())
+    let kinds: [SpadesBid; 2] = [.Nil, .BlindNil]
+    let worth: [i32; 2] = [100, 200]
+    for k in 0..2u64 {
+        for taken in 0..2u8 {
+            // One partner bids 4 and takes 4; the other bids nil and takes `taken`.
+            let nil_part: i32 = if taken == 0 { worth[k] } else { 1 - worth[k] }
+            st.bids = [kinds[k], .Normal(4), .Normal(4), .Normal(4)]
+            st.tricks_won = [taken, 4, 4, 5 - taken]
+            assert st.hand_result()[0].score_delta == 40 + nil_part
+            st.bids = [.Normal(4), .Normal(4), kinds[k], .Normal(4)]
+            st.tricks_won = [4, 4, taken, 5 - taken]
+            assert st.hand_result()[0].score_delta == 40 + nil_part
+        }
+    }
+}
+
+test "a forced spade lead narrows what the others may hold, and bidding closes after four" {
+    let st = SpadesState.from_deal(suits_deal(), .North, SpadesRules.standard())
+    for _ in 0..4u64 { st.apply_bid(.Normal(3))? }
+    assert (try st.apply_bid(.Normal(3))).is_err()
+    st.apply_play(cards.core.Card.parse("5S")?)?
+    // East can hold only spades, so North sees just the 26 red cards split between South and West.
+    assert st.undetermined_space(.North).count_u64() == 10_400_600
 }
