@@ -1,0 +1,370 @@
+namespace cards.contest
+
+priv const CONTEST_CHUNKS: u64 = 64
+priv const LN_2: f64 = 0.693147180559945309417232121458176568
+priv const LN_10: f64 = 2.302585092994045684017991454684364208
+priv const SQRT_2: f64 = 1.414213562373095048801688724209698079
+priv const INV_SQRT_2: f64 = 0.707106781186547524400844362104849039
+
+priv fn sqrt_f64(x: f64) -> f64 {
+    if !(x > 0.0) {
+        return 0.0
+    }
+    if x == x * 0.5 {
+        return x
+    }
+    let y: f64 = x
+    let scale: f64 = 1.0
+    while y >= 65536.0 {
+        y = y / 65536.0
+        scale = scale * 256.0
+    }
+    while y < 0.0000152587890625 {
+        y = y * 65536.0
+        scale = scale / 256.0
+    }
+    while y >= 4.0 {
+        y = y * 0.25
+        scale = scale * 2.0
+    }
+    while y < 1.0 {
+        y = y * 4.0
+        scale = scale * 0.5
+    }
+    let g: f64 = 0.5 * (y + 1.0)
+    for _ in 0..8u64 {
+        g = 0.5 * (g + y / g)
+    }
+    g * scale
+}
+
+priv fn ln_f64(x: f64) -> f64 {
+    if !(x > 0.0) || x == x * 0.5 {
+        return 0.0
+    }
+    let m: f64 = x
+    let k: f64 = 0.0
+    while m >= 65536.0 {
+        m = m / 65536.0
+        k = k + 16.0
+    }
+    while m < 0.0000152587890625 {
+        m = m * 65536.0
+        k = k - 16.0
+    }
+    while m > SQRT_2 {
+        m = m * 0.5
+        k = k + 1.0
+    }
+    while m < INV_SQRT_2 {
+        m = m * 2.0
+        k = k - 1.0
+    }
+    let t: f64 = (m - 1.0) / (m + 1.0)
+    let t2: f64 = t * t
+    let term: f64 = t
+    let sum: f64 = t
+    let denom: f64 = 1.0
+    for _ in 0..14u64 {
+        term = term * t2
+        denom = denom + 2.0
+        sum = sum + term / denom
+    }
+    2.0 * sum + k * LN_2
+}
+
+/// A Hearts player policy that chooses legal cards from an imperfect-information view.
+@derive(Copy, Eq, Show)
+pub enum Player {
+    Heuristic
+    Random
+    Lowest
+    Noisy { one_in: u64 }
+}
+
+/// Chooses a legal card for `p` using only `view`, `legal`, and the choice's RNG stream.
+pub fn Player.choose(
+    p: Player,
+    view: cards.hearts.HeartsView,
+    legal: cards.core.CardSet,
+    mut rng: cards.rng.Xoshiro256,
+) -> cards.core.Card {
+    match p {
+        .Heuristic => cards.hearts.heuristic_play(view, legal)
+        .Random => cards.hearts.random_play(legal, mut rng)
+        .Lowest => legal.lowest() ?? cards.core.TWO_OF_CLUBS
+        .Noisy { one_in } => {
+            if one_in > 0 && rng.below_u64(one_in) == 0 {
+                cards.hearts.random_play(legal, mut rng)
+            } else {
+                cards.hearts.heuristic_play(view, legal)
+            }
+        }
+    }
+}
+
+/// Plays a single no-pass Hearts hand with a player assigned to each seat.
+pub fn play_hand(
+    deal: cards.deal.Deal4,
+    players: [Player; 4],
+    chance_seed: u64,
+    rules: cards.hearts.HeartsRules,
+) -> [i16; 4] {
+    let state = cards.hearts.HeartsState.single_hand(deal, rules)
+    while state.phase == .Playing {
+        let seat = state.current_seat()
+        let stream_id: u64 = seat.index() * 13 + state.trick_no.to_u64()
+        let rng = cards.rng.Xoshiro256.from_stream(chance_seed, stream_id)
+        let card = players[seat.index()].choose(state.observation(seat), state.legal_moves(), mut rng)
+        state.apply_play_legal(card)
+    }
+    state.hand_scores()
+}
+
+/// Exact integer accumulator for per-deal candidate edges.
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    pub deals: u64 = 0
+    pub unit: i64 = 1
+    pub sum: i64 = 0
+    pub sum_sq: i64 = 0
+}
+
+priv fn Edge.add(mut e: Edge, x: i64) {
+    e.deals += 1
+    e.sum += x
+    e.sum_sq += x * x
+}
+
+priv fn Edge.merge(a: Edge, b: Edge) -> Edge {
+    Edge {
+        deals: a.deals + b.deals,
+        unit: a.unit,
+        sum: a.sum + b.sum,
+        sum_sq: a.sum_sq + b.sum_sq,
+    }
+}
+
+/// Returns the mean edge in points per hand (`0.0` when there are no deals).
+pub fn Edge.mean(e: Edge) -> f64 {
+    if e.deals == 0 || e.unit == 0 {
+        return 0.0
+    }
+    e.sum.to_f64() / (e.deals.to_f64() * e.unit.to_f64())
+}
+
+/// Returns the standard error of `Edge.mean`, using the sample variance (`0.0` for fewer than two deals).
+pub fn Edge.std_error(e: Edge) -> f64 {
+    if e.deals < 2 || e.unit == 0 {
+        return 0.0
+    }
+    let n: f64 = e.deals.to_f64()
+    let s: f64 = e.sum.to_f64()
+    let sxx: f64 = e.sum_sq.to_f64() - (s * s) / n
+    if sxx <= 0.0 {
+        return 0.0
+    }
+    let abs_unit: f64 = if e.unit < 0 { -e.unit.to_f64() } else { e.unit.to_f64() }
+    sqrt_f64(sxx / (n * (n - 1.0))) / abs_unit
+}
+
+/// Configuration selecting which deals a contest plays.
+@derive(Copy, Eq, Show)
+pub struct ContestConfig {
+    pub deals: u64 = 10_000
+    pub seed: u64 = 1
+    pub first_deal: u64 = 0
+}
+
+/// Result of a swapped-pair contest (two games per deal).
+@derive(Copy, Eq, Show)
+pub struct SwappedPair {
+    pub edge: Edge
+    pub wins: Edge
+}
+
+/// Returns the candidate's Elo difference from `r.wins`, or `.None` if undefined.
+pub fn SwappedPair.elo(r: SwappedPair) -> Option<f64> {
+    if r.wins.deals == 0 {
+        return .None
+    }
+    let p: f64 = r.wins.mean()
+    if p <= 0.0 || p >= 1.0 {
+        return .None
+    }
+    .Some(400.0 * ln_f64(p / (1.0 - p)) / LN_10)
+}
+
+/// Returns the standard error of `SwappedPair.elo`, or `.None` if undefined.
+pub fn SwappedPair.elo_error(r: SwappedPair) -> Option<f64> {
+    if r.wins.deals == 0 {
+        return .None
+    }
+    let p: f64 = r.wins.mean()
+    if p <= 0.0 || p >= 1.0 {
+        return .None
+    }
+    .Some((400.0 / LN_10) * r.wins.std_error() / (p * (1.0 - p)))
+}
+
+/// Result of a both-ways contest (eight games per deal).
+@derive(Eq, Show)
+pub struct BothWays {
+    pub alone: Edge
+    pub crowd: Edge
+    pub overall: Edge
+}
+
+priv struct ContestChunk {
+    start_deal: u64
+    count: u64
+    seed: u64
+    candidate: Player
+    baseline: Player
+    rules: cards.hearts.HeartsRules
+}
+
+priv fn make_deal(seed: u64, deal_no: u64) -> (cards.deal.Deal4, u64) {
+    let rng = cards.rng.Xoshiro256.from_stream(seed, deal_no)
+    let deal = cards.deal.Deal4.random_fast(mut rng)
+    let chance_seed = rng.next_u64()
+    (deal, chance_seed)
+}
+
+priv fn score_sum(scores: [i16; 4]) -> i64 {
+    scores[0].to_i64() + scores[1].to_i64() + scores[2].to_i64() + scores[3].to_i64()
+}
+
+priv fn build_chunks(
+    candidate: Player,
+    baseline: Player,
+    cfg: ContestConfig,
+    rules: cards.hearts.HeartsRules,
+) -> Vec<ContestChunk> {
+    let n_chunks: u64 = if cfg.deals < CONTEST_CHUNKS { cfg.deals } else { CONTEST_CHUNKS }
+    let out: Vec<ContestChunk> = Vec.with_capacity(n_chunks)
+    if n_chunks == 0 {
+        return out
+    }
+    let base: u64 = cfg.deals / n_chunks
+    let rem: u64 = cfg.deals % n_chunks
+    let cursor: u64 = cfg.first_deal
+    for i in 0..n_chunks {
+        let count: u64 = if i < rem { base + 1 } else { base }
+        out.push(ContestChunk {
+            start_deal: cursor,
+            count,
+            seed: cfg.seed,
+            candidate,
+            baseline,
+            rules,
+        })
+        cursor += count
+    }
+    out
+}
+
+priv fn run_swapped_chunk(c: ContestChunk) -> SwappedPair {
+    let edge = Edge { unit: 4 }
+    let wins = Edge { unit: 4 }
+    for i in 0..c.count {
+        let deal_no: u64 = c.start_deal + i
+        let (deal, chance_seed) = make_deal(c.seed, deal_no)
+        let rem: u64 = deal_no % 3
+        let mate: u64 = rem + 1
+        let o1: u64 = if rem == 0 { 2 } else { 1 }
+        let o2: u64 = if rem == 2 { 2 } else { 3 }
+
+        let p1: [Player; 4] = [c.baseline; 4]
+        p1[0] = c.candidate
+        p1[mate] = c.candidate
+
+        let p2: [Player; 4] = [c.candidate; 4]
+        p2[0] = c.baseline
+        p2[mate] = c.baseline
+
+        let s1 = play_hand(deal, p1, chance_seed, c.rules)
+        let s2 = play_hand(deal, p2, chance_seed, c.rules)
+
+        let cand1: i64 = s1[0].to_i64() + s1[mate].to_i64()
+        let base1: i64 = s1[o1].to_i64() + s1[o2].to_i64()
+        let cand2: i64 = s2[o1].to_i64() + s2[o2].to_i64()
+        let base2: i64 = s2[0].to_i64() + s2[mate].to_i64()
+
+        edge.add((base1 - cand1) + (base2 - cand2))
+
+        let w1: i64 = if cand1 < base1 { 2 } else if cand1 == base1 { 1 } else { 0 }
+        let w2: i64 = if cand2 < base2 { 2 } else if cand2 == base2 { 1 } else { 0 }
+        wins.add(w1 + w2)
+    }
+    SwappedPair { edge, wins }
+}
+
+priv fn run_both_ways_chunk(c: ContestChunk) -> BothWays {
+    let alone = Edge { unit: 12 }
+    let crowd = Edge { unit: 12 }
+    let overall = Edge { unit: 24 }
+    for i in 0..c.count {
+        let deal_no: u64 = c.start_deal + i
+        let (deal, chance_seed) = make_deal(c.seed, deal_no)
+
+        let alone_sum: i64 = 0
+        for seat_idx in 0..4u64 {
+            let players: [Player; 4] = [c.baseline; 4]
+            players[seat_idx] = c.candidate
+            let scores = play_hand(deal, players, chance_seed, c.rules)
+            alone_sum += score_sum(scores) - scores[seat_idx].to_i64() * 4
+        }
+
+        let crowd_sum: i64 = 0
+        for seat_idx in 0..4u64 {
+            let players: [Player; 4] = [c.candidate; 4]
+            players[seat_idx] = c.baseline
+            let scores = play_hand(deal, players, chance_seed, c.rules)
+            crowd_sum += scores[seat_idx].to_i64() * 4 - score_sum(scores)
+        }
+
+        alone.add(alone_sum)
+        crowd.add(crowd_sum)
+        overall.add(alone_sum + crowd_sum)
+    }
+    BothWays { alone, crowd, overall }
+}
+
+/// Runs a parallel swapped-pair contest over `cfg.first_deal .. cfg.first_deal + cfg.deals`.
+pub fn swapped_pair(
+    candidate: Player,
+    baseline: Player,
+    cfg: ContestConfig,
+    rules: cards.hearts.HeartsRules,
+) -> SwappedPair needs { std.tasks.Tasks } {
+    let chunks = build_chunks(candidate, baseline, cfg, rules)
+    let partials = std.tasks.par_map(chunks, { c => run_swapped_chunk(c) })
+    let edge = Edge { unit: 4 }
+    let wins = Edge { unit: 4 }
+    for p in partials {
+        edge = Edge.merge(edge, p.edge)
+        wins = Edge.merge(wins, p.wins)
+    }
+    SwappedPair { edge, wins }
+}
+
+/// Runs a parallel both-ways contest over `cfg.first_deal .. cfg.first_deal + cfg.deals`.
+pub fn both_ways(
+    candidate: Player,
+    baseline: Player,
+    cfg: ContestConfig,
+    rules: cards.hearts.HeartsRules,
+) -> BothWays needs { std.tasks.Tasks } {
+    let chunks = build_chunks(candidate, baseline, cfg, rules)
+    let partials = std.tasks.par_map(chunks, { c => run_both_ways_chunk(c) })
+    let alone = Edge { unit: 12 }
+    let crowd = Edge { unit: 12 }
+    let overall = Edge { unit: 24 }
+    for p in partials {
+        alone = Edge.merge(alone, p.alone)
+        crowd = Edge.merge(crowd, p.crowd)
+        overall = Edge.merge(overall, p.overall)
+    }
+    BothWays { alone, crowd, overall }
+}
