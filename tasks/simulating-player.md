@@ -130,6 +130,7 @@ priv fn best_over(worlds: Vec<cards.hearts.HeartsState>, me: u64, own_only: bool
 test "simulating: a world made from a view looks the same to its seat, and keeps the jack's winner" {
     let rng = cards.rng.Xoshiro256.from_seed(81)
     let jacks: u64 = 0
+    let voids: u64 = 0
     let rules = cards.hearts.HeartsRules { jack_of_diamonds: true }
     for dir in PASSES {
         for seed in 0..40u64 {
@@ -145,11 +146,18 @@ test "simulating: a world made from a view looks the same to its seat, and keeps
                 assert world.hands[seat.next().index()] == hands[0]
                 assert world.hands[seat.partner().index()] == hands[1]
                 assert world.hands[seat.prev().index()] == hands[2]
+                let others: [cards.core.Seat; 3] = [seat.next(), seat.partner(), seat.prev()]
+                for k in 0..3u64 {
+                    let shown = view.voids[others[k].index()]
+                    assert hands[k].is_subset_of(cards.trick.allowed_cards_from_voids(shown))
+                    if shown != 0 { voids += 1 }
+                }
                 if st.jack_diamond_winner < 4 { jacks += 1 }
             }
         }
     }
     assert jacks > 0
+    assert voids > 0
 }
 
 test "simulating: late in a hand it plays every arrangement once, and wants a moon" {
@@ -213,7 +221,7 @@ test "simulating: with no worlds, or one legal card, it answers as the heuristic
 }
 ```
 
-The edge in this one was measured over 20,000 deals with a separate program.
+The edge in the first test here was measured over 20,000 deals with a separate program.
 
 `src/contest/simulating_contest_tests.blood`:
 
@@ -233,5 +241,20 @@ test "contest: the simulating player beats the heuristic by the edge measured on
     assert many.edge.mean() > 4.0 * many.edge.std_error()
     let even = provide { std.tasks.PoolTasks } { swapped_pair(five, five, ContestConfig { deals: 100, seed: 22 }, rules) }
     assert even.edge.sum == 0
+}
+
+test "contest: the simulating player gets the number of worlds it was given" {
+    for seed in 0..40u64 {
+        let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(seed))
+        let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+        st.apply_play_legal(cards.core.TWO_OF_CLUBS)
+        let view = st.observation(st.current_seat())
+        let legal = st.legal_moves()
+        for worlds in 1..4u64 {
+            let player: Player = .Simulating { worlds }
+            let want = cards.sim.simulated_play(view, legal, worlds, mut cards.rng.Xoshiro256.from_seed(seed))
+            assert player.choose(view, legal, mut cards.rng.Xoshiro256.from_seed(seed)) == want
+        }
+    }
 }
 ```
