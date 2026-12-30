@@ -1,0 +1,186 @@
+namespace cards.spades
+
+/// Chooses a random legal bid in 1..=5 (or occasional Nil).
+pub fn random_bid(mut rng: cards.rng.Xoshiro256) -> SpadesBid {
+    let r = rng.below_u64(10)
+    if r == 0 {
+        return .Nil
+    }
+    .Normal((rng.below_u64(5) + 1).to_u8())
+}
+
+/// Fast zero-allocation heuristic Spades bid based on high Spades, side Aces/Kings, and short suits.
+pub fn heuristic_bid(hand: cards.core.CardSet) -> SpadesBid {
+    let spades = hand.cards_of_suit(.Spades)
+    let est: u8 = 0
+
+    // Count strong Spades (Q, K, A) + extra length beyond 3
+    if spades.contains(cards.core.Card.new(.Spades, .Ace)) { est += 1 }
+    if spades.contains(cards.core.Card.new(.Spades, .King)) && spades.len() >= 2 { est += 1 }
+    if spades.contains(cards.core.Card.new(.Spades, .Queen)) && spades.len() >= 3 { est += 1 }
+    if spades.len() >= 4 {
+        est += spades.len() - 3
+    }
+
+    // Count side-suit Aces and guarded Kings
+    let side_suits: [cards.core.Suit; 3] = [.Clubs, .Diamonds, .Hearts]
+    for s in side_suits {
+        let cards_s = hand.cards_of_suit(s)
+        if cards_s.contains(cards.core.Card.new(s, .Ace)) { est += 1 }
+        if cards_s.contains(cards.core.Card.new(s, .King)) && cards_s.len() >= 2 { est += 1 }
+    }
+
+    if est == 0 {
+        // Bid Nil only if we don't hold AS or KS
+        if !spades.contains(cards.core.Card.new(.Spades, .Ace))
+            && !spades.contains(cards.core.Card.new(.Spades, .King)) {
+            return .Nil
+        }
+        return .Normal(1)
+    }
+    if est > 13 {
+        return .Normal(13)
+    }
+    .Normal(est)
+}
+
+/// Picks a uniformly random legal card for the active seat (zero heap allocations).
+pub fn random_play(state: SpadesState, mut rng: cards.rng.Xoshiro256) -> cards.core.Card {
+    let legal = state.legal_moves()
+    let k: u8 = rng.below_u64(legal.len().to_u64()).to_u8()
+    legal.nth_card(k) ?? cards.core.TWO_OF_CLUBS
+}
+
+priv fn lowest_rank_card(set: cards.core.CardSet) -> cards.core.Card {
+    let scan: cards.core.CardSet = set
+    let best = scan.pop_lowest() ?? cards.core.TWO_OF_CLUBS
+    while scan.pop_lowest() is .Some(c) {
+        if c.rank() < best.rank() {
+            best = c
+        }
+    }
+    best
+}
+
+priv fn highest_rank_card(set: cards.core.CardSet) -> cards.core.Card {
+    let scan: cards.core.CardSet = set
+    let best = scan.pop_lowest() ?? cards.core.TWO_OF_CLUBS
+    while scan.pop_lowest() is .Some(c) {
+        if c.rank() > best.rank() {
+            best = c
+        }
+    }
+    best
+}
+
+/// Fast zero-allocation Nil-aware heuristic Spades play policy.
+pub fn heuristic_play(state: SpadesState) -> cards.core.Card {
+    let legal = state.legal_moves()
+    if legal.len() == 1 {
+        return legal.lowest() ?? cards.core.TWO_OF_CLUBS
+    }
+    let seat = state.current_seat()
+    let is_nil = state.bids[seat.index()].is_nil()
+
+    // Leading
+    if state.trick.is_empty() {
+        if is_nil {
+            return lowest_rank_card(legal)
+        }
+        let non_spades = legal.difference(cards.core.CardSet.of_suit(.Spades))
+        if !non_spades.is_empty() {
+            return highest_rank_card(non_spades)
+        }
+        return highest_rank_card(legal)
+    }
+
+    let lead_suit = state.trick.lead_suit
+    let in_suit = legal.cards_of_suit(lead_suit)
+    let win_card = state.trick.current_winner_card() ?? cards.core.TWO_OF_CLUBS
+    let partner_winning = state.trick.winning_seat == seat.partner()
+
+    // Nil player always tries to lose the trick safely
+    if is_nil {
+        if !in_suit.is_empty() {
+            if win_card.suit() == lead_suit {
+                let lower = in_suit.difference(in_suit.higher_than(win_card))
+                if !lower.is_empty() {
+                    return lower.highest() ?? cards.core.TWO_OF_CLUBS
+                }
+            } else {
+                // Already trumped -> safely dump highest card of led suit
+                return in_suit.highest() ?? cards.core.TWO_OF_CLUBS
+            }
+            return in_suit.lowest() ?? cards.core.TWO_OF_CLUBS
+        }
+        let non_spades = legal.difference(cards.core.CardSet.of_suit(.Spades))
+        if !non_spades.is_empty() {
+            return highest_rank_card(non_spades)
+        }
+        return legal.lowest() ?? cards.core.TWO_OF_CLUBS
+    }
+
+    // Standard player: if partner is already winning, play low
+    if partner_winning {
+        if !in_suit.is_empty() {
+            return in_suit.lowest() ?? cards.core.TWO_OF_CLUBS
+        }
+        let non_spades = legal.difference(cards.core.CardSet.of_suit(.Spades))
+        if !non_spades.is_empty() {
+            return lowest_rank_card(non_spades)
+        }
+        return legal.lowest() ?? cards.core.TWO_OF_CLUBS
+    }
+
+    // Try to win the trick
+    if !in_suit.is_empty() {
+        if win_card.suit() == lead_suit {
+            let winners = in_suit.higher_than(win_card)
+            if !winners.is_empty() {
+                return winners.lowest() ?? cards.core.TWO_OF_CLUBS
+            }
+        }
+        return in_suit.lowest() ?? cards.core.TWO_OF_CLUBS
+    }
+
+    // Void in led suit: trump with lowest winning Spade if possible
+    let spades = legal.cards_of_suit(.Spades)
+    if !spades.is_empty() {
+        if win_card.suit() == .Spades {
+            let overtrumps = spades.higher_than(win_card)
+            if !overtrumps.is_empty() {
+                return overtrumps.lowest() ?? cards.core.TWO_OF_CLUBS
+            }
+        } else {
+            return spades.lowest() ?? cards.core.TWO_OF_CLUBS
+        }
+    }
+    lowest_rank_card(legal)
+}
+
+/// Plays a Spades hand to completion using random bidding and play.
+pub fn play_hand_random(mut state: SpadesState, mut rng: cards.rng.Xoshiro256) -> [TeamHandResult; 2] {
+    while state.phase == .Bidding {
+        let bid = random_bid(mut rng)
+        state.apply_bid_legal(bid)
+    }
+    while state.phase == .Playing {
+        let card = random_play(state, mut rng)
+        state.apply_play_legal(card)
+    }
+    state.hand_result()
+}
+
+/// Plays a Spades hand to completion using heuristic bidding and Nil-aware heuristic play.
+pub fn play_hand_heuristic(mut state: SpadesState) -> [TeamHandResult; 2] {
+    while state.phase == .Bidding {
+        let seat = state.current_seat()
+        let bid = heuristic_bid(state.hands[seat.index()])
+        state.apply_bid_legal(bid)
+    }
+    while state.phase == .Playing {
+        let card = heuristic_play(state)
+        state.apply_play_legal(card)
+    }
+    state.hand_result()
+}

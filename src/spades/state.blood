@@ -1,0 +1,413 @@
+namespace cards.spades
+
+/// Imperfect-information observation of a Spades hand from a single seat's perspective.
+@derive(Copy, Eq, Show)
+pub struct SpadesView {
+    pub seat: cards.core.Seat
+    pub hand: cards.core.CardSet
+    pub played: cards.core.CardSet
+    pub voids: [u8; 4]
+    pub hand_sizes: [u8; 4]
+    pub trick: cards.trick.Trick
+    pub bids: [SpadesBid; 4]
+    pub tricks_won: [u8; 4]
+    pub phase: SpadesPhase
+    pub dealer: cards.core.Seat
+    pub bid_count: u8
+    pub trick_no: u8
+    pub spades_broken: bool
+    pub rules: SpadesRules
+}
+
+/// Complete state of a single 4-player Spades hand.
+///
+/// Zero heap allocations. `deal_id: uint.U128` is kept alongside rather than inside hot state.
+@derive(Eq, Show)
+pub struct SpadesState {
+    pub hands: [cards.core.CardSet; 4]
+    pub played: cards.core.CardSet
+    pub voids: [u8; 4]
+    pub trick: cards.trick.Trick
+    pub bids: [SpadesBid; 4]
+    pub tricks_won: [u8; 4]
+    pub phase: SpadesPhase
+    pub dealer: cards.core.Seat
+    pub bid_count: u8
+    pub trick_no: u8
+    pub spades_broken: bool
+    pub rules: SpadesRules
+}
+
+/// Creates a new Spades hand in the `Bidding` phase.
+/// Seat left of `dealer` bids first and leads Trick 1.
+pub fn SpadesState.from_deal(
+    deal: cards.deal.Deal4,
+    dealer: cards.core.Seat,
+    rules: SpadesRules,
+) -> SpadesState {
+    let first_actor = dealer.next()
+    SpadesState {
+        hands: deal.hands,
+        played: cards.core.CardSet.empty(),
+        voids: [0; 4],
+        trick: cards.trick.Trick.new(first_actor),
+        bids: [.Normal(0); 4],
+        tricks_won: [0; 4],
+        phase: .Bidding,
+        dealer,
+        bid_count: 0,
+        trick_no: 0,
+        spades_broken: false,
+        rules,
+    }
+}
+
+/// Returns the seat whose turn it is to bid or play.
+pub fn SpadesState.current_seat(state: SpadesState) -> cards.core.Seat {
+    if state.phase == .Bidding {
+        return state.dealer.advance(1 + state.bid_count)
+    }
+    state.trick.current_seat()
+}
+
+/// Returns true iff all 13 tricks have been played.
+pub fn SpadesState.is_hand_over(state: SpadesState) -> bool {
+    state.phase == .HandOver
+}
+
+/// Records a pre-validated bid for the active bidder and transitions to `Playing` after 4 bids.
+pub fn SpadesState.apply_bid_legal(mut state: SpadesState, bid: SpadesBid) {
+    let seat = state.current_seat()
+    state.bids[seat.index()] = bid
+    state.bid_count += 1
+    if state.bid_count >= 4 {
+        state.phase = .Playing
+        state.trick = cards.trick.Trick.new(state.dealer.next())
+    }
+}
+
+/// Validates and records a bid for the active bidder.
+pub fn SpadesState.apply_bid(mut state: SpadesState, bid: SpadesBid) fails { IllegalBid } {
+    if state.phase != .Bidding {
+        fail IllegalBid {}
+    }
+    match bid {
+        .Normal(n) => {
+            if n == 0 || n > 13 {
+                fail IllegalBid {}
+            }
+        }
+        .Nil => ()
+        .BlindNil => {
+            if !state.rules.allow_blind_nil {
+                fail IllegalBid {}
+            }
+        }
+    }
+    state.apply_bid_legal(bid)
+}
+
+/// Computes the exact legal-move bitmask for the active seat in O(1) bitwise operations.
+pub fn SpadesState.legal_moves(state: SpadesState) -> cards.core.CardSet {
+    if state.phase != .Playing {
+        return cards.core.CardSet.empty()
+    }
+    let seat = state.current_seat()
+    let hand = state.hands[seat.index()]
+
+    if state.trick.is_empty() {
+        if !state.rules.must_break_spades || state.spades_broken {
+            return hand
+        }
+        let non_spades = hand.difference(cards.core.CardSet.of_suit(.Spades))
+        if !non_spades.is_empty() {
+            return non_spades
+        }
+        return hand
+    }
+    cards.trick.follow_suit_legal(hand, state.trick.lead_suit)
+}
+
+/// Applies an already-verified legal card play in the hot simulation loop.
+pub fn SpadesState.apply_play_legal(mut state: SpadesState, card: cards.core.Card) {
+    let seat = state.current_seat()
+    let s_idx = seat.index()
+
+    // Deductive constraint tracking
+    if state.trick.is_empty() {
+        if state.rules.must_break_spades && !state.spades_broken && card.suit() == .Spades {
+            state.voids[s_idx] |= cards.trick.mark_only_suit(.Spades)
+        }
+    } else if card.suit() != state.trick.lead_suit {
+        state.voids[s_idx] = cards.trick.mark_void(state.voids[s_idx], state.trick.lead_suit)
+    }
+
+    if card.suit() == .Spades {
+        state.spades_broken = true
+    }
+
+    state.hands[s_idx].remove(card)
+    state.played.insert(card)
+    let _ = state.trick.play_with_trump(card, .Spades)
+
+    if state.trick.is_complete() {
+        let winner = state.trick.winning_seat
+        state.tricks_won[winner.index()] += 1
+        state.trick_no += 1
+        if state.trick_no >= 13 {
+            state.phase = .HandOver
+        } else {
+            state.trick = cards.trick.Trick.new(winner)
+        }
+    }
+}
+
+/// Validates and applies a card play, failing with `IllegalMove` if not legal.
+pub fn SpadesState.apply_play(mut state: SpadesState, card: cards.core.Card) fails { IllegalMove } {
+    if !state.legal_moves().contains(card) {
+        fail IllegalMove {}
+    }
+    state.apply_play_legal(card)
+}
+
+priv fn score_team(
+    bid_a: SpadesBid,
+    tricks_a: u8,
+    bid_b: SpadesBid,
+    tricks_b: u8,
+    rules: SpadesRules,
+) -> TeamHandResult {
+    let delta: i32 = 0
+    let nil_made: u8 = 0
+    let nil_failed: u8 = 0
+    let failed_nil_tricks: u8 = 0
+
+    // Score individual Nil / BlindNil bids
+    match bid_a {
+        .Nil => {
+            if tricks_a == 0 {
+                delta += 100
+                nil_made += 1
+            } else {
+                delta -= 100
+                nil_failed += 1
+                failed_nil_tricks += tricks_a
+            }
+        }
+        .BlindNil => {
+            if tricks_a == 0 {
+                delta += 200
+                nil_made += 1
+            } else {
+                delta -= 200
+                nil_failed += 1
+                failed_nil_tricks += tricks_a
+            }
+        }
+        .Normal(_) => ()
+    }
+    match bid_b {
+        .Nil => {
+            if tricks_b == 0 {
+                delta += 100
+                nil_made += 1
+            } else {
+                delta -= 100
+                nil_failed += 1
+                failed_nil_tricks += tricks_b
+            }
+        }
+        .BlindNil => {
+            if tricks_b == 0 {
+                delta += 200
+                nil_made += 1
+            } else {
+                delta -= 200
+                nil_failed += 1
+                failed_nil_tricks += tricks_b
+            }
+        }
+        .Normal(_) => ()
+    }
+
+    // Score combined non-nil contract
+    let team_bid: u8 = bid_a.tricks_target() + bid_b.tricks_target()
+    let non_nil_tricks: u8 = (if bid_a.is_nil() { 0 } else { tricks_a })
+        + (if bid_b.is_nil() { 0 } else { tricks_b })
+
+    let bags: u8 = 0
+    let contract_set: bool = false
+
+    if team_bid > 0 {
+        let counted_tricks: u8 = if rules.nil_tricks_count_as_bags {
+            non_nil_tricks
+        } else {
+            non_nil_tricks + failed_nil_tricks
+        }
+        if counted_tricks >= team_bid {
+            let over: u8 = counted_tricks - team_bid
+            let extra_nil_bags: u8 = if rules.nil_tricks_count_as_bags { failed_nil_tricks } else { 0 }
+            bags = over + extra_nil_bags
+            delta += (team_bid.to_i32() * 10) + bags.to_i32()
+        } else {
+            contract_set = true
+            delta -= team_bid.to_i32() * 10
+            if rules.nil_tricks_count_as_bags {
+                bags = failed_nil_tricks
+                delta += bags.to_i32()
+            }
+        }
+    } else if rules.nil_tricks_count_as_bags {
+        // Double-nil hand: any tricks taken count as bags
+        bags = failed_nil_tricks
+        delta += bags.to_i32()
+    }
+
+    TeamHandResult {
+        score_delta: delta,
+        bags_gained: bags,
+        nil_made,
+        nil_failed,
+        contract_set,
+    }
+}
+
+/// Computes per-team scoring results for the completed hand (Team 0 = N/S, Team 1 = E/W).
+pub fn SpadesState.hand_result(state: SpadesState) -> [TeamHandResult; 2] {
+    let t0 = score_team(state.bids[0], state.tricks_won[0], state.bids[2], state.tricks_won[2], state.rules)
+    let t1 = score_team(state.bids[1], state.tricks_won[1], state.bids[3], state.tricks_won[3], state.rules)
+    [t0, t1]
+}
+
+/// Returns the imperfect-information observation legally visible to `seat`.
+pub fn SpadesState.observation(state: SpadesState, seat: cards.core.Seat) -> SpadesView {
+    SpadesView {
+        seat,
+        hand: state.hands[seat.index()],
+        played: state.played,
+        voids: state.voids,
+        hand_sizes: [
+            state.hands[0].len(),
+            state.hands[1].len(),
+            state.hands[2].len(),
+            state.hands[3].len(),
+        ],
+        trick: state.trick,
+        bids: state.bids,
+        tricks_won: state.tricks_won,
+        phase: state.phase,
+        dealer: state.dealer,
+        bid_count: state.bid_count,
+        trick_no: state.trick_no,
+        spades_broken: state.spades_broken,
+        rules: state.rules,
+    }
+}
+
+/// Builds the exact mid-game `UndeterminedSpace` from `seat`'s perspective.
+///
+/// Opponents are ordered clockwise from `seat`: `[seat.next(), seat.partner(), seat.prev()]`.
+pub fn SpadesState.undetermined_space(
+    state: SpadesState,
+    seat: cards.core.Seat,
+) -> cards.deal.UndeterminedSpace {
+    let opps: [cards.core.Seat; 3] = [seat.next(), seat.partner(), seat.prev()]
+    let empty = cards.core.CardSet.empty()
+    let fixed: [cards.core.CardSet; 3] = [empty; 3]
+    let hand_sizes: [u8; 3] = [0; 3]
+    let allowed: [cards.core.CardSet; 3] = [empty; 3]
+
+    let my_hand = state.hands[seat.index()]
+    let undetermined = cards.core.CardSet.full_deck()
+        .difference(state.played)
+        .difference(my_hand)
+
+    for k in 0..3u64 {
+        let o_idx = opps[k].index()
+        hand_sizes[k] = state.hands[o_idx].len()
+        allowed[k] = cards.trick.allowed_cards_from_voids(state.voids[o_idx])
+    }
+
+    cards.deal.UndeterminedSpace.build(undetermined, fixed, hand_sizes, allowed)
+}
+
+/// Returns a cloned `SpadesState` with the 3 other seats' hands replaced by `opp_hands`
+/// (in clockwise order `[seat.next(), seat.partner(), seat.prev()]`), for mid-game rollouts.
+pub fn SpadesState.with_opponent_hands(
+    state: SpadesState,
+    seat: cards.core.Seat,
+    opp_hands: [cards.core.CardSet; 3],
+) -> SpadesState {
+    let next = state.clone()
+    next.hands[seat.next().index()] = opp_hands[0]
+    next.hands[seat.partner().index()] = opp_hands[1]
+    next.hands[seat.prev().index()] = opp_hands[2]
+    next
+}
+
+/// Multi-hand 4-player Spades match state with cumulative team scores and sandbag tracking.
+@derive(Eq, Show)
+pub struct SpadesMatchState {
+    pub team_scores: [i32; 2]
+    pub team_bags: [u8; 2]
+    pub hand_no: u16
+    pub rules: SpadesRules
+    pub hand: SpadesState
+    pub match_over: bool
+}
+
+/// Starts a new Spades match with North as initial dealer (East bids and leads first).
+pub fn SpadesMatchState.new(first_deal: cards.deal.Deal4, rules: SpadesRules) -> SpadesMatchState {
+    SpadesMatchState {
+        team_scores: [0; 2],
+        team_bags: [0; 2],
+        hand_no: 0,
+        rules,
+        hand: SpadesState.from_deal(first_deal, .North, rules),
+        match_over: false,
+    }
+}
+
+/// Applies the completed hand's scores and bag rollovers, and checks match termination.
+pub fn SpadesMatchState.finish_hand(mut m: SpadesMatchState) {
+    let res = m.hand.hand_result()
+    for t in 0..2u64 {
+        m.team_scores[t] += res[t].score_delta
+        m.team_bags[t] += res[t].bags_gained
+        if m.rules.bag_penalty_threshold > 0 {
+            while m.team_bags[t] >= m.rules.bag_penalty_threshold {
+                m.team_bags[t] -= m.rules.bag_penalty_threshold
+                m.team_scores[t] -= m.rules.bag_penalty_points.to_i32()
+            }
+        }
+    }
+    m.hand_no += 1
+
+    let target: i32 = m.rules.target_score.to_i32()
+    let floor: i32 = m.rules.min_score.to_i32()
+    let reached_top = m.team_scores[0] >= target || m.team_scores[1] >= target
+    let hit_floor = m.team_scores[0] <= floor || m.team_scores[1] <= floor
+    if (reached_top || hit_floor) && m.team_scores[0] != m.team_scores[1] {
+        m.match_over = true
+    }
+}
+
+/// Starts the next hand in the match with the dealer rotated clockwise.
+pub fn SpadesMatchState.start_next_hand(mut m: SpadesMatchState, next_deal: cards.deal.Deal4) {
+    let dealer = cards.core.Seat.from_u8_mod4((m.hand_no % 4).to_u8())
+    m.hand = SpadesState.from_deal(next_deal, dealer, m.rules)
+}
+
+/// Returns the winning team (`0` for N/S, `1` for E/W), or `.None` if tied/not finished.
+pub fn SpadesMatchState.winner_team(m: SpadesMatchState) -> Option<u8> {
+    if !m.match_over {
+        return .None
+    }
+    if m.team_scores[0] > m.team_scores[1] {
+        return .Some(0)
+    }
+    if m.team_scores[1] > m.team_scores[0] {
+        return .Some(1)
+    }
+    .None
+}

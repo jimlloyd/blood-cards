@@ -1,0 +1,131 @@
+namespace cards.spades
+
+test "spades bidding, breaking spades, and trump trick resolution" {
+    // Deal 0: N=Clubs, E=Diamonds, S=Hearts, W=Spades
+    let deal = cards.deal.Deal4.unrank(uint.U128.zero())?
+    let st = SpadesState.from_deal(deal, .North, SpadesRules.standard())
+    assert st.phase == .Bidding
+    assert st.current_seat() == .East
+
+    st.apply_bid(.Nil)?
+    st.apply_bid(.Nil)?
+    st.apply_bid(.Normal(13))?
+    st.apply_bid(.Nil)?
+    assert st.phase == .Playing
+    assert st.current_seat() == .East
+
+    // East leads 2D, South discards 2H (void D), West trumps with 2S (breaks Spades!), North discards 2C
+    st.apply_play(cards.core.Card.parse("2D")?)?
+    st.apply_play(cards.core.Card.parse("2H")?)?
+    assert cards.trick.is_marked_void(st.voids[2], .Diamonds)
+    st.apply_play(cards.core.Card.parse("2S")?)?
+    assert st.spades_broken
+    st.apply_play(cards.core.Card.parse("2C")?)?
+    assert st.tricks_won[3] == 1
+    assert st.current_seat() == .West
+
+    // Play out remaining 12 tricks: West has all Spades and wins all 13!
+    let rng = cards.rng.Xoshiro256.from_seed(11)
+    let res = play_hand_random(mut st, mut rng)
+    assert st.is_hand_over()
+    assert st.tricks_won[3] == 13
+    // Team 0 (N/S): both Nil, both took 0 -> +200
+    assert res[0].score_delta == 200 && res[0].nil_made == 2 && res[0].bags_gained == 0
+    // Team 1 (E/W): E Nil made (+100), W Normal(13) made (+130) -> +230
+    assert res[1].score_delta == 230 && res[1].nil_made == 1 && !res[1].contract_set
+}
+
+test "spades scoring: contract set, failed nil, blind nil, and 10-bag rollover" {
+    let deal = cards.deal.Deal4.unrank(uint.U128.zero())?
+    let rules = SpadesRules.standard()
+    let m = SpadesMatchState.new(deal, rules)
+
+    // Preload 8 bags on Team 1 to verify 10-bag -100 rollover when gaining 3 bags
+    m.team_bags[1] = 8
+    // East bids BlindNil (0 tricks -> +200), South bids Normal(2) (0 tricks -> set -20),
+    // West bids Normal(10) (13 tricks -> +103, 3 bags), North bids Normal(1) (0 tricks -> combined N/S bid 3, set -30)
+    m.hand.apply_bid(.BlindNil)?
+    m.hand.apply_bid(.Normal(2))?
+    m.hand.apply_bid(.Normal(10))?
+    m.hand.apply_bid(.Normal(1))?
+    let rng = cards.rng.Xoshiro256.from_seed(2)
+    let _ = play_hand_random(mut m.hand, mut rng)
+    m.finish_hand()
+
+    // Team 0: combined bid 3, 0 tricks -> -30
+    assert m.team_scores[0] == -30
+    // Team 1: BlindNil (+200) + Normal(10) made with 3 bags (+103) = +303; bags 8+3=11 -> -100 penalty, 1 bag left -> +203!
+    assert m.team_scores[1] == 203
+    assert m.team_bags[1] == 1
+}
+
+test "spades real-world containment invariant in undetermined_space" {
+    let rng = cards.rng.Xoshiro256.from_seed(8080)
+    for _ in 0..8u64 {
+        let (deal, _) = cards.deal.Deal4.random_with_id(mut rng)
+        let st = SpadesState.from_deal(deal, .North, SpadesRules.standard())
+        while st.phase == .Bidding {
+            let s = st.current_seat()
+            st.apply_bid(heuristic_bid(st.hands[s.index()]))?
+        }
+
+        let step: u64 = 0
+        while st.phase == .Playing {
+            if step % 10 == 0 {
+                let seat = st.current_seat()
+                let space = st.undetermined_space(seat)
+                assert !space.is_empty()
+                let true_opps: [cards.core.CardSet; 3] = [
+                    st.hands[seat.next().index()],
+                    st.hands[seat.partner().index()],
+                    st.hands[seat.prev().index()],
+                ]
+                let id = space.rank(true_opps)?
+                let unranked = space.unrank(id)?
+                assert unranked[0] == true_opps[0]
+                assert unranked[1] == true_opps[1]
+                assert unranked[2] == true_opps[2]
+            }
+            let card = heuristic_play(st)
+            st.apply_play(card)?
+            step += 1
+        }
+        assert st.tricks_won[0] + st.tricks_won[1] + st.tricks_won[2] + st.tricks_won[3] == 13
+    }
+}
+
+test "spades multi-hand match terminates cleanly" {
+    let rng = cards.rng.Xoshiro256.from_seed(2718)
+    let (first, _) = cards.deal.Deal4.random_with_id(mut rng)
+    let m = SpadesMatchState.new(first, SpadesRules { target_score: 250 })
+    while !m.match_over {
+        let _ = play_hand_heuristic(mut m.hand)
+        m.finish_hand()
+        if !m.match_over {
+            let (next_d, _) = cards.deal.Deal4.random_with_id(mut rng)
+            m.start_next_hand(next_d)
+        }
+    }
+    assert m.hand_no >= 1
+    assert m.winner_team().is_some()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_spades_zero_alloc_workload() -> i64 {
+    let rng = cards.rng.Xoshiro256.from_seed(404)
+    let acc: i64 = 0
+    for _ in 0..8u64 {
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        let st1 = SpadesState.from_deal(deal, .North, SpadesRules.standard())
+        let r1 = play_hand_random(mut st1, mut rng)
+        let st2 = SpadesState.from_deal(deal, .South, SpadesRules.standard())
+        let r2 = play_hand_heuristic(mut st2)
+        acc += r1[0].score_delta.to_i64() + r2[1].score_delta.to_i64()
+    }
+    acc
+}
+
+test "spades full hand simulations perform zero heap allocations" {
+    let _ = run_spades_zero_alloc_workload()
+    assert true
+}

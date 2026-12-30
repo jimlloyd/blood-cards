@@ -1,0 +1,118 @@
+namespace cards.spades
+
+priv fn suits_deal() -> cards.deal.Deal4 {
+    cards.deal.Deal4 {
+        hands: [
+            cards.core.CardSet.of_suit(.Clubs),
+            cards.core.CardSet.of_suit(.Spades),
+            cards.core.CardSet.of_suit(.Hearts),
+            cards.core.CardSet.of_suit(.Diamonds),
+        ],
+    }
+}
+
+test "bids: zero is Nil, and Blind Nil needs its switch" {
+    assert SpadesBid.from_u8(0)? == .Nil
+    assert SpadesBid.from_u8(13)? == .Normal(13)
+    assert (try SpadesBid.from_u8(14)).is_err()
+    let st = SpadesState.from_deal(suits_deal(), .North, SpadesRules { allow_blind_nil: false })
+    assert (try st.apply_bid(.Normal(0))).is_err()
+    assert (try st.apply_bid(.Normal(14))).is_err()
+    assert (try st.apply_bid(.BlindNil)).is_err()
+    assert st.bid_count == 0
+}
+
+test "leading a spade: what it proves, with and without the breaking rule" {
+    // East holds all the spades and leads first.
+    for must_break in [true, false] {
+        let st = SpadesState.from_deal(suits_deal(), .North, SpadesRules { must_break_spades: must_break })
+        for _ in 0..4u64 { st.apply_bid(.Normal(3))? }
+        st.apply_play(cards.core.Card.parse("5S")?)?
+        for s in [cards.core.Suit.Clubs, cards.core.Suit.Diamonds, cards.core.Suit.Hearts] {
+            assert cards.trick.is_marked_void(st.voids[1], s) == must_break
+        }
+    }
+    // With the rule off, a mixed hand may lead a spade at once.
+    let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(41))
+    let free = SpadesState.from_deal(deal, .North, SpadesRules { must_break_spades: false })
+    for _ in 0..4u64 { free.apply_bid(.Normal(3))? }
+    assert !deal.hand(.East).cards_of_suit(.Spades).is_empty()
+    assert free.legal_moves() == deal.hand(.East)
+}
+
+test "scoring: when both partners fail Nil, their tricks are bags" {
+    let st = SpadesState.from_deal(suits_deal(), .North, SpadesRules.standard())
+    st.bids = [.Nil, .Normal(4), .Nil, .Normal(4)]
+    st.tricks_won = [2, 4, 3, 4]
+    let r = st.hand_result()
+    assert r[0].score_delta == -195 && r[0].bags_gained == 5 && r[0].nil_failed == 2
+}
+
+// One finished hand in which N/S bid 4 and take `ns`, and E/W bid 4 and take the rest.
+priv fn finish(mut m: SpadesMatchState, ns: u8) {
+    m.hand.bids = [.Normal(2), .Normal(2), .Normal(2), .Normal(2)]
+    m.hand.tricks_won = [ns, 13 - ns, 0, 0]
+    m.hand.phase = .HandOver
+    m.finish_hand()
+}
+
+test "match: the tenth bag costs 100, the target ends it exactly, a tie plays on" {
+    let m = SpadesMatchState.new(suits_deal(), SpadesRules.standard())
+    m.team_bags = [8, 0]
+    finish(mut m, 6)
+    assert m.team_scores == [42 - 100, 43] && m.team_bags == [0, 3]
+    assert !m.match_over
+
+    m.team_scores = [458, 0]
+    m.team_bags = [0, 0]
+    finish(mut m, 6)
+    assert m.team_scores[0] == 500 && m.match_over
+    assert (m.winner_team() ?? 9) == 0
+
+    let tied = SpadesMatchState.new(suits_deal(), SpadesRules.standard())
+    tied.team_scores = [501, 500]
+    finish(mut tied, 6)
+    assert tied.team_scores == [543, 543] && !tied.match_over
+    assert tied.winner_team().is_none()
+}
+
+test "a player's view shows its own hand, and a sampled world puts each hand in its seat" {
+    let rng = cards.rng.Xoshiro256.from_seed(42)
+    let deal = cards.deal.Deal4.random_fast(mut rng)
+    let other = cards.deal.Deal4.random_fast(mut rng)
+    let st = SpadesState.from_deal(deal, .North, SpadesRules.standard())
+    for s in cards.core.ALL_SEATS {
+        assert st.observation(s).hand == deal.hand(s)
+        let world = st.with_opponent_hands(s, [other.hand(s.next()), other.hand(s.partner()), other.hand(s.prev())])
+        for q in cards.core.ALL_SEATS {
+            assert world.hands[q.index()] == (if q == s { deal.hand(q) } else { other.hand(q) })
+        }
+    }
+}
+
+test "scoring: Nil and Blind Nil count the same for either partner" {
+    let st = SpadesState.from_deal(suits_deal(), .North, SpadesRules.standard())
+    let kinds: [SpadesBid; 2] = [.Nil, .BlindNil]
+    let worth: [i32; 2] = [100, 200]
+    for k in 0..2u64 {
+        for taken in 0..2u8 {
+            // One partner bids 4 and takes 4; the other bids nil and takes `taken`.
+            let nil_part: i32 = if taken == 0 { worth[k] } else { 1 - worth[k] }
+            st.bids = [kinds[k], .Normal(4), .Normal(4), .Normal(4)]
+            st.tricks_won = [taken, 4, 4, 5 - taken]
+            assert st.hand_result()[0].score_delta == 40 + nil_part
+            st.bids = [.Normal(4), .Normal(4), kinds[k], .Normal(4)]
+            st.tricks_won = [4, 4, taken, 5 - taken]
+            assert st.hand_result()[0].score_delta == 40 + nil_part
+        }
+    }
+}
+
+test "a forced spade lead narrows what the others may hold, and bidding closes after four" {
+    let st = SpadesState.from_deal(suits_deal(), .North, SpadesRules.standard())
+    for _ in 0..4u64 { st.apply_bid(.Normal(3))? }
+    assert (try st.apply_bid(.Normal(3))).is_err()
+    st.apply_play(cards.core.Card.parse("5S")?)?
+    // East can hold only spades, so North sees just the 26 red cards split between South and West.
+    assert st.undetermined_space(.North).count_u64() == 10_400_600
+}
