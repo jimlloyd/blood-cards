@@ -1,0 +1,57 @@
+// Expected values printed by the generator authors' own C code:
+// xoshiro256plusplus.c and splitmix64.c, from https://prng.di.unimi.it/
+namespace cards.rng
+
+test "matches the reference C code: output from a known state" {
+    let r = Xoshiro256.from_state([1, 2, 3, 4])
+    let expected: [u64; 6] = [
+        41943041,
+        58720359,
+        3588806011781223,
+        3591011842654386,
+        9228616714210784205,
+        9973669472204895162,
+    ]
+    for i in 0..6u64 { assert r.next_u64() == expected[i] }
+}
+
+test "matches the reference C code: seeding through SplitMix64" {
+    let r = Xoshiro256.from_seed(42)
+    let expected: [u64; 6] = [
+        15021278609987233951,
+        5881210131331364753,
+        18149643915985481100,
+        12933668939759105464,
+        14637574242682825331,
+        10848501901068131965,
+    ]
+    for i in 0..6u64 { assert r.next_u64() == expected[i] }
+}
+
+test "matches the reference C code: jump" {
+    let r = Xoshiro256.from_seed(12345)
+    r.jump()
+    let expected: [u64; 6] = [
+        16495551538688628208,
+        16334666377481631085,
+        11010348400664020839,
+        33290450891201358,
+        6407561930066208614,
+        13455996817406226399,
+    ]
+    for i in 0..6u64 { assert r.next_u64() == expected[i] }
+}
+
+test "matches the reference C code: long jump" {
+    let r = Xoshiro256.from_seed(12345)
+    r.long_jump()
+    let expected: [u64; 6] = [
+        10686367145108318464,
+        16181752283606175955,
+        11085605240367687609,
+        4955700841609074407,
+        16839336847892606993,
+        5435868339981903539,
+    ]
+    for i in 0..6u64 { assert r.next_u64() == expected[i] }
+}

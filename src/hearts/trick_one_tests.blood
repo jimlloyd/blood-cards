@@ -1,0 +1,82 @@
+namespace cards.hearts
+
+// South holds every penalty card but the 2 of hearts, so it must throw one away on trick one.
+priv fn penalty_deal() -> cards.deal.Deal4 {
+    let two = cards.core.CardSet.empty().with_card(cards.core.Card.new(.Hearts, .Two))
+    let south = penalty_cards_set().difference(two)
+    let spades = cards.core.CardSet.of_suit(.Spades).difference(penalty_cards_set())
+    cards.deal.Deal4 {
+        hands: [
+            cards.core.CardSet.of_suit(.Clubs),
+            cards.core.CardSet.of_suit(.Diamonds),
+            south,
+            spades.union(two),
+        ],
+    }
+}
+
+test "points go to the seat that wins the trick, not the one that led" {
+    let rng = cards.rng.Xoshiro256.from_seed(61)
+    let moved: u64 = 0
+    for _ in 0..50u64 {
+        let state = HeartsState.single_hand(cards.deal.Deal4.random_fast(mut rng), HeartsRules.standard())
+        let expected: [u8; 4] = [0; 4]
+        while state.phase == .Playing {
+            let leader = state.trick.leader
+            let best = cards.core.TWO_OF_CLUBS
+            let winner = leader
+            let points: u8 = 0
+            for k in 0..4u8 {
+                let seat = state.current_seat()
+                let card = random_play(state, mut rng)
+                state.apply_play(card)?
+                points += if card == cards.core.QUEEN_OF_SPADES { 13 } else if card.suit() == .Hearts { 1 } else { 0 }
+                if k == 0 || (card.suit() == best.suit() && card.rank() > best.rank()) {
+                    best = card
+                    winner = seat
+                }
+            }
+            expected[winner.index()] += points
+            if points > 0 && winner != leader { moved += 1 }
+        }
+        assert state.points_taken == expected
+    }
+    assert moved > 50
+}
+
+test "a penalty card on trick one: the queen stays possible, other spades do not" {
+    let state = HeartsState.single_hand(penalty_deal(), HeartsRules.standard())
+    state.apply_play(cards.core.TWO_OF_CLUBS)?
+    state.apply_play(cards.core.Card.parse("2D")?)?
+    state.apply_play(cards.core.Card.parse("3H")?)?
+    let space = state.undetermined_space(.West)
+    let north = state.hands[0]
+    let east = state.hands[1]
+    let south = state.hands[2]
+    // Seen from West: the real hands, with South holding the queen, are possible.
+    assert (try space.rank([north, east, south])).is_ok()
+    // Give South a low club of North's for a heart: impossible, as South showed no clubs.
+    let club = cards.core.Card.parse("3C")?
+    let heart = cards.core.Card.parse("4H")?
+    let north_swapped = north.without_card(club).with_card(heart)
+    let south_swapped = south.without_card(heart).with_card(club)
+    assert (try space.rank([north_swapped, east, south_swapped])).is_err()
+
+    // Seen from North, the queen's neighbour in West's hand cannot be South's.
+    let low = cards.core.Card.parse("2S")?
+    let view = state.undetermined_space(.North)
+    let west = state.hands[3]
+    assert (try view.rank([east, south, west])).is_ok()
+    assert (try view.rank([east, south.without_card(heart).with_card(low), west.without_card(low).with_card(heart)])).is_err()
+}
+
+test "with points allowed on trick one, a heart there proves only that the player is out of clubs" {
+    let state = HeartsState.single_hand(penalty_deal(), HeartsRules { no_points_on_trick_one: false })
+    state.apply_play(cards.core.TWO_OF_CLUBS)?
+    state.apply_play(cards.core.Card.parse("2D")?)?
+    state.apply_play(cards.core.Card.parse("3H")?)?
+    assert cards.trick.is_marked_void(state.voids[2], .Clubs)
+    assert !cards.trick.is_marked_void(state.voids[2], .Diamonds)
+    assert !cards.trick.is_marked_void(state.voids[2], .Spades)
+    assert state.penalty_only_trick1 == 0
+}
