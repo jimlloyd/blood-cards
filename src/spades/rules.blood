@@ -1,0 +1,82 @@
+namespace cards.spades
+
+/// Error returned when an illegal Spades bid is attempted.
+@derive(Copy, Eq, Show)
+pub struct IllegalBid {}
+
+/// Error returned when an illegal Spades card play is attempted.
+@derive(Copy, Eq, Show)
+pub struct IllegalMove {}
+
+/// A player's bid for a single Spades hand.
+@derive(Copy, Eq, Show)
+pub enum SpadesBid {
+    Normal(u8)
+    Nil
+    BlindNil
+}
+
+/// Converts a trick count `0..=13` into a SpadesBid (`0 => Nil`, `1..=13 => Normal(n)`).
+pub fn SpadesBid.from_u8(n: u8) -> SpadesBid fails { IllegalBid } {
+    if n == 0 {
+        return .Nil
+    }
+    if n <= 13 {
+        return .Normal(n)
+    }
+    fail IllegalBid {}
+}
+
+/// Returns the non-nil trick target (0 for Nil/BlindNil, `n` for Normal(n)).
+pub fn SpadesBid.tricks_target(b: SpadesBid) -> u8 {
+    match b {
+        .Normal(n) => n
+        .Nil => 0
+        .BlindNil => 0
+    }
+}
+
+/// Returns true if the bid is Nil or BlindNil.
+pub fn SpadesBid.is_nil(b: SpadesBid) -> bool {
+    match b {
+        .Normal(_) => false
+        .Nil => true
+        .BlindNil => true
+    }
+}
+
+/// Configurable rule set for 4-player partnership Spades.
+@derive(Copy, Eq, Show)
+pub struct SpadesRules {
+    pub must_break_spades: bool = true
+    pub allow_blind_nil: bool = true
+    pub nil_tricks_count_as_bags: bool = true
+    pub bag_penalty_threshold: u8 = 10
+    pub bag_penalty_points: i16 = 100
+    pub target_score: i16 = 500
+    pub min_score: i16 = -200
+}
+
+/// Returns the standard 4-player Spades ruleset.
+pub fn SpadesRules.standard() -> SpadesRules {
+    SpadesRules {}
+}
+
+/// Current phase of a single Spades hand.
+@repr(u8)
+@derive(Copy, Eq, Show)
+pub enum SpadesPhase {
+    Bidding
+    Playing
+    HandOver
+}
+
+/// Per-team outcome of a single completed Spades hand (before cumulative bag rollover).
+@derive(Copy, Eq, Show)
+pub struct TeamHandResult {
+    pub score_delta: i32
+    pub bags_gained: u8
+    pub nil_made: u8
+    pub nil_failed: u8
+    pub contract_set: bool
+}
