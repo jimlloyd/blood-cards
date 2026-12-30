@@ -1,77 +1,6 @@
 namespace cards.contest
 
 priv const CONTEST_CHUNKS: u64 = 64
-priv const LN_2: f64 = 0.693147180559945309417232121458176568
-priv const LN_10: f64 = 2.302585092994045684017991454684364208
-priv const SQRT_2: f64 = 1.414213562373095048801688724209698079
-priv const INV_SQRT_2: f64 = 0.707106781186547524400844362104849039
-
-priv fn sqrt_f64(x: f64) -> f64 {
-    if !(x > 0.0) {
-        return 0.0
-    }
-    if x == x * 0.5 {
-        return x
-    }
-    let y: f64 = x
-    let scale: f64 = 1.0
-    while y >= 65536.0 {
-        y = y / 65536.0
-        scale = scale * 256.0
-    }
-    while y < 0.0000152587890625 {
-        y = y * 65536.0
-        scale = scale / 256.0
-    }
-    while y >= 4.0 {
-        y = y * 0.25
-        scale = scale * 2.0
-    }
-    while y < 1.0 {
-        y = y * 4.0
-        scale = scale * 0.5
-    }
-    let g: f64 = 0.5 * (y + 1.0)
-    for _ in 0..8u64 {
-        g = 0.5 * (g + y / g)
-    }
-    g * scale
-}
-
-priv fn ln_f64(x: f64) -> f64 {
-    if !(x > 0.0) || x == x * 0.5 {
-        return 0.0
-    }
-    let m: f64 = x
-    let k: f64 = 0.0
-    while m >= 65536.0 {
-        m = m / 65536.0
-        k = k + 16.0
-    }
-    while m < 0.0000152587890625 {
-        m = m * 65536.0
-        k = k - 16.0
-    }
-    while m > SQRT_2 {
-        m = m * 0.5
-        k = k + 1.0
-    }
-    while m < INV_SQRT_2 {
-        m = m * 2.0
-        k = k - 1.0
-    }
-    let t: f64 = (m - 1.0) / (m + 1.0)
-    let t2: f64 = t * t
-    let term: f64 = t
-    let sum: f64 = t
-    let denom: f64 = 1.0
-    for _ in 0..14u64 {
-        term = term * t2
-        denom = denom + 2.0
-        sum = sum + term / denom
-    }
-    2.0 * sum + k * LN_2
-}
 
 /// A Hearts player policy that chooses legal cards from an imperfect-information view.
 @derive(Copy, Eq, Show)
@@ -165,7 +94,7 @@ pub fn Edge.std_error(e: Edge) -> f64 {
         return 0.0
     }
     let abs_unit: f64 = if e.unit < 0 { -e.unit.to_f64() } else { e.unit.to_f64() }
-    sqrt_f64(sxx / (n * (n - 1.0))) / abs_unit
+    (sxx / (n * (n - 1.0))).sqrt() / abs_unit
 }
 
 /// Configuration selecting which deals a contest plays.
@@ -192,7 +121,7 @@ pub fn SwappedPair.elo(r: SwappedPair) -> Option<f64> {
     if p <= 0.0 || p >= 1.0 {
         return .None
     }
-    .Some(400.0 * ln_f64(p / (1.0 - p)) / LN_10)
+    .Some(400.0 * (p / (1.0 - p)).log10())
 }
 
 /// Returns the standard error of `SwappedPair.elo`, or `.None` if undefined.
@@ -204,7 +133,7 @@ pub fn SwappedPair.elo_error(r: SwappedPair) -> Option<f64> {
     if p <= 0.0 || p >= 1.0 {
         return .None
     }
-    .Some((400.0 / LN_10) * r.wins.std_error() / (p * (1.0 - p)))
+    .Some(400.0 / 10.0f64.ln() * r.wins.std_error() / (p * (1.0 - p)))
 }
 
 /// Result of a both-ways contest (eight games per deal).
@@ -215,6 +144,7 @@ pub struct BothWays {
     pub overall: Edge
 }
 
+@derive(Copy)
 priv struct ContestChunk {
     start_deal: u64
     count: u64

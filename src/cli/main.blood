@@ -64,13 +64,6 @@ priv fn usage_text() -> str {
     """
 }
 
-priv fn has_noisy_prefix(s: str) -> bool {
-    if s.len() <= 6 {
-        return false
-    }
-    s.byte(0) == 'n' && s.byte(1) == 'o' && s.byte(2) == 'i' && s.byte(3) == 's' && s.byte(4) == 'y' && s.byte(5) == ':'
-}
-
 priv fn parse_player(s: str) -> cards.contest.Player fails { CliError } {
     if s == "heuristic" {
         return .Heuristic
@@ -81,13 +74,9 @@ priv fn parse_player(s: str) -> cards.contest.Player fails { CliError } {
     if s == "lowest" {
         return .Lowest
     }
-    if has_noisy_prefix(s) {
-        let buf = std.bytes.Bytes.new()
-        for i in 6u64..s.len() {
-            buf.push_byte(s.byte(i))
-        }
-        let num_str = buf.to_str() ?? ""
-        let n = std.num.parse_u64(num_str) catch {
+    let parts = s.split(":")
+    if parts.len() == 2 && parts[0] == "noisy" {
+        let n = std.num.parse_u64(parts[1]) catch {
             std.Malformed { .. } => fail CliError { msg: "invalid player '$s' (expected noisy:N with N >= 1)" }
             std.Overflow { .. } => fail CliError { msg: "player parameter overflow '$s'" }
         }
