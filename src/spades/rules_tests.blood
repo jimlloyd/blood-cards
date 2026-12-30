@@ -129,4 +129,14 @@ test "match: exactly at the floor plays on, one point below ends it" {
     finish(mut below, 2)
     assert below.team_scores[0] == -201 && below.match_over
     assert (below.winner_team() ?? 9) == 1
+
+    // The same for E/W: N/S take 11, so E/W take 2.
+    let other = SpadesMatchState.new(suits_deal(), SpadesRules.standard())
+    other.team_scores = [0, -160]
+    finish(mut other, 11)
+    assert other.team_scores[1] == -200 && !other.match_over
+    other.team_scores = [0, -161]
+    finish(mut other, 11)
+    assert other.team_scores[1] == -201 && other.match_over
+    assert (other.winner_team() ?? 9) == 0
 }
