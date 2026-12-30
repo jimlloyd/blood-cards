@@ -1,6 +1,6 @@
 # Requirements: High-Performance 52-Card Game & Monte Carlo Library (`cards`)
 
-This document captures the explicit and inferred requirements for a Blood library supporting standard 52-card games, with **Hearts** as the canonical game, **Spades** as a first-class second game, exact 128-bit deal indexing, and high-throughput multithreaded Monte Carlo simulation.
+This document captures the explicit, inferred, and confirmed requirements for a Blood library (plus a small CLI simulation runner) supporting standard 52-card games, with **Hearts** as the canonical game, **Spades** as a first-class second game, exact 128-bit deal indexing, exact mid-game undetermined-card subset bijections, and high-throughput multithreaded Monte Carlo simulation.
 
 ---
 
@@ -8,15 +8,18 @@ This document captures the explicit and inferred requirements for a Blood librar
 
 ### 1.1 Primary Goals
 - Provide a reusable, zero-allocation Blood library for games played with a standard 52-card deck.
-- Support **Hearts** completely (canonical use case) and **Spades** as a first-class game demonstrating library generality.
-- Provide an exact, invertible bijection between 128-bit integers `0..D-1` and all `D` distinct deals, plus unbiased random deal generation capable of producing every possible deal.
+- Support **4-player Hearts** completely (canonical use case) and **4-player Spades** as a first-class second game demonstrating library generality.
+- Provide an exact, invertible bijection between 128-bit integers `0..D-1` and all `D` distinct deals using fast mixed-radix combinadics, plus unbiased random deal generation capable of producing every possible deal.
+- Provide an exact, game-agnostic **mid-game undetermined-card subset solver & bijection** (`0..D_sub-1`) incorporating all hard logical constraints visible to the active player, enabling zero-rejection uniform determinization and late-hand exhaustive enumeration for mid-game rollouts.
 - Optimize aggressively for **Monte Carlo simulation throughput** (single-threaded speed and multi-core scaling).
+- Ship a small **CLI simulation runner** binary alongside the library and `blood bench` suites.
 - Maintain clean separation between **core card primitives**, **deal combinatorics**, **game rules/state**, **player policies**, and the **parallel simulation runner**.
 
 ### 1.2 Non-Goals (Initial Release)
-- Graphical UI / networking / human interactive frontend (though clean formatting, parsing, and replay logs will make building a CLI/TUI/GUI on top straightforward).
-- Non-standard decks (e.g., Jokers, Pinochle double decks, Tarot) in v1, though card/deck internals should stay clean enough not to preclude future extensions.
-- Game-specific neural networks or deep RL training loops (the library provides the fast environment, legal-move generation, observation views, and rollout engine that AI/search algorithms can plug into).
+- Graphical UI / networking / interactive human frontend (clean formatting, parsing, and replay logs will make building a TUI/GUI on top straightforward).
+- 3-player / 5-player Hearts variants in v1 (deferred to later releases; core `DealShape` already supports arbitrary 52-card partitions).
+- Non-standard decks (Jokers, Pinochle double decks, Tarot) in v1.
+- Neural network / deep RL training loops (the library provides the fast environment, legal moves, observations, subset bijection, and rollout engine that search/AI agents plug into).
 
 ---
 
@@ -30,25 +33,23 @@ This document captures the explicit and inferred requirements for a Blood librar
 ### 2.2 Bitset Hand / Subset Representation (`CardSet`)
 - **`CardSet`**: `@derive(Copy, Eq, Hash)` backed by a single `u64` (52 active bits).
 - **O(1) bit-level operations** using hardware intrinsics (`std.u64.popcount`, `trailing_zeros`, `leading_zeros`):
-  - Insert, remove, test membership, union, intersection, difference, symmetric difference, complement within 52-card deck.
+  - Insert, remove, test membership, union, intersection, difference, symmetric difference, complement within the 52-card deck.
   - Card count (`len`), emptiness (`is_empty`), subset/disjoint checks.
   - Suit slicing / filtering: extract all cards of a given suit (`cards_of_suit`), check void (`is_void`), count cards in a suit.
   - Lowest and highest card in the set or within a given suit (`lowest`, `highest`, `lowest_in_suit`, `highest_in_suit`, `higher_than(card)`).
-  - Zero-allocation iteration over set bits (e.g., popping lowest set bit via `x & (x - 1)` / `trailing_zeros`).
-  - Select the *k*-th set bit (`nth_card(k)`) for O(1)/fast random move selection from a legal-move bitmask without building a `Vec`.
+  - Zero-allocation bit iteration (clearing lowest set bit via `x & (x - 1)` + `trailing_zeros`).
+  - Select the *k*-th set bit (`nth_card(k)`) for fast random move selection directly from a legal-move bitmask without allocating a `Vec`.
 
-### 2.3 Ordered Deck & Fixed-Capacity Card Lists (Inferred)
-- **`CardList` / `Deck`**: fixed-capacity stack-allocated array (`[u8; 52]` + `u8` length, `@derive(Copy)`) for games that need card order (draw piles, discard piles, stock, trick history, Fisher-Yates shuffles) with **zero heap allocation**.
+### 2.3 Ordered Deck & Fixed-Capacity Card Lists
+- **`CardList` / `Deck`**: fixed-capacity stack-allocated array (`[u8; 52]` + `u8` length, `@derive(Copy)`) for games and helpers that need card order (draw piles, discard piles, stock, trick history, Fisher-Yates shuffles) with **zero heap allocation**.
 
-### 2.4 Seats & Trick Primitives (Inferred)
-- **`Seat`**: compact player index (`u8`, `0..N-1`; standard 4-player seats `North=0, East=1, South=2, West=3` with clockwise `next()` and partner `partner()` helpers).
-- **`Trick`**: compact `@derive(Copy)` struct tracking:
-  - Lead seat, number of cards played (`0..4` or `0..N`), cards played in seat/play order, lead suit, current winning seat, and current winning card.
-  - Fast incremental updates on each card play (no rescanning on every query).
+### 2.4 Seats & Trick Primitives
+- **`Seat`**: compact player index (`u8`, `0..N-1`; standard 4-player seats `North=0, East=1, South=2, West=3` with clockwise `next()` and `partner()` helpers).
+- **`Trick`**: compact `@derive(Copy)` struct tracking lead seat, cards played (`0..4`), play order, lead suit, current winning seat, and current winning card, updated incrementally on each play.
 
 ---
 
-## 3. Exact Combinatorics, 128-Bit Deal Indexing & Random Dealing
+## 3. Exact Combinatorics, 128-Bit Deal Indexing & Mid-Game Subset Bijection
 
 ### 3.1 Exact Number of Distinct Deals (`D`)
 For a standard 4-player deal of 13 cards per labeled seat (Hearts, Spades, Bridge, Whist), where order within each hand does not matter:
@@ -64,10 +65,10 @@ $$D = \frac{52!}{(13!)^4} = \binom{52}{13} \times \binom{39}{13} \times \binom{2
   - Hex: `0x0000_0000_ad55_e315_634d_da65_8bf4_9200`
   - Bit length: **96 bits** ($2^{95} < D < 2^{96}$)
 
-Because $D > 2^{64}$, 64-bit integers are insufficient. The library will use 128-bit unsigned integers via Blood's first-party `uint.U128` (`limbs: [u64; 2]`), which provides `div_rem_u64`, `mul_wide`, `bit_len`, comparisons, and decimal/hex formatting.
+Because $D > 2^{64}$, 64-bit integers are insufficient. The library uses 128-bit unsigned integers via Blood's first-party `uint.U128` (`limbs: [u64; 2]`), which provides `div_rem_u64`, `mul_wide`, `bit_len`, comparisons, and decimal/hex formatting.
 
-### 3.2 Generalized Deal Shapes (`DealShape`) (Inferred)
-To support a variety of 52-card games beyond 4×13, the deal engine will support general multinomial partitions $(k_0, k_1, \dots, k_{m-1})$ where $\sum k_i = 52$ (an undealt stock or kitty is modeled as a final bucket):
+### 3.2 Generalized Deal Shapes (`DealShape`)
+To support a variety of 52-card games beyond 4×13, the deal engine supports general multinomial partitions $(k_0, k_1, \dots, k_{m-1})$ where $\sum k_i = 52$ (an undealt stock or kitty is modeled as a final bucket):
 
 | Game / Variant | Partition | Exact $D$ | Bits | Fits in `U128`? |
 |---|---|---:|---:|:---:|
@@ -79,184 +80,214 @@ To support a variety of 52-card games beyond 4×13, the deal engine will support
 | 6-player 8-card (+ 4 kitty) | `(8, 8, 8, 8, 8, 8, 4)` | `~7.82 × 10^38` | 130 | No (fails with `Overflow`) |
 
 - `DealShape` validates $\sum k_i = 52$ and computes exact `deal_count() -> U128`, failing explicitly with `Overflow` if $D \ge 2^{128}$.
-- A specialized, precomputed fast path will be provided for the canonical `(13, 13, 13, 13)` 4-player deal.
+- A specialized, precomputed fast path is provided for the canonical `(13, 13, 13, 13)` 4-player deal.
 
-### 3.3 Bijection: `0..D-1` ↔ Distinct Deals
-- **`unrank(id: U128) -> Deal fails { DealOutOfRange }`**:
-  - Maps every integer `id` in `0..D-1` to a unique, valid `Deal` (array of disjoint `CardSet` hands covering all 52 cards with exact hand sizes).
-  - Rejects `id >= D` with `DealOutOfRange`.
-- **`rank(deal: Deal) -> U128 fails { InvalidDeal }`**:
-  - Exact inverse of `unrank`: maps any valid `Deal` back to its canonical integer in `0..D-1`.
-  - Rejects invalid deals (overlapping cards, wrong hand sizes, missing cards) with `InvalidDeal`.
+### 3.3 Full-Deal Bijection: `0..D-1` ↔ Distinct Deals (Mixed-Radix Combinadic)
+- **Algorithm (Confirmed)**: **Fast mixed-radix combinadic** ranking and unranking:
+  - For 4×13, decompose `id: U128` via just **two** `U128.div_rem_u64` calls (`C(26,13)` and `C(39,13)`) into `(c0, c1, c2)` where each `c_i` fits in `u64`.
+  - Unrank each `c_i` into a 13-card subset of the remaining pool using pure `u64` arithmetic, `CardSet` bitmasks, and a read-only `.rodata` Pascal's triangle `const C: [[u64; 14]; 53]` (fitting in L1 cache); assign the remaining 13 cards to Seat 3.
+  - Same mixed-radix construction generalizes directly to any `DealShape` with $D < 2^{128}$.
+- **API**:
+  - `unrank(id: U128) -> Deal fails { DealOutOfRange }`
+  - `rank(deal: Deal) -> U128 fails { InvalidDeal }`
 - **Mandatory mathematical invariants**:
   - `rank(unrank(id)) == id` for all `id` in `0..D-1`.
   - `unrank(rank(deal)) == deal` for all valid deals.
-  - `unrank(0)` and `unrank(D - 1)` succeed and represent distinct extremes of the ordering.
-- **Performance requirement for unranking**:
-  - Use a precomputed `const` Pascal's triangle (`C(n, k)` up to `n = 52`, fitting in L1 cache) and mixed-radix combinadic decomposition (only **two** `U128.div_rem_u64` calls for 4×13; all inner loops use pure `u64` arithmetic and bitmasks), OR Pavlicek's standard Bridge deal numbering (see Open Question #1).
+  - `unrank(0)` and `unrank(D - 1)` succeed; `unrank(D)` and `unrank(U128.MAX)` fail with `DealOutOfRange`.
   - Zero heap allocation.
 
 ### 3.4 Unbiased Random Deal Generation Covering All `D` Deals
 - **PRNG State Requirement ($\ge 256$ bits)**:
-  - A 64-bit PRNG (such as Blood's default `std.rand.Rng { state: u64 }`) has at most $2^{64}$ states and can never generate more than $\approx 3.4 \times 10^{-10}$ of all $D$ deals.
-  - The library will implement a fast, `@derive(Copy)` **256-bit PRNG** (specifically **Xoshiro256++**, seeded via SplitMix64 from a 128-bit or 256-bit seed, plus OS entropy seeding via `std.sys.Random` when desired).
-  - Period $2^{256} - 1 \gg D$ (and even $> 52!$), with built-in O(1) `.jump()` and `.long_jump()` operations for non-overlapping parallel worker streams!
+  - A 64-bit PRNG (such as `std.rand.Rng { state: u64 }`) has at most $2^{64}$ states and can never reach more than $\approx 3.4 \times 10^{-10}$ of all $D$ deals.
+  - The library implements a fast, `@derive(Copy)` **256-bit PRNG (`Xoshiro256++`)**, seeded via SplitMix64 from 128-bit or 256-bit seeds (plus OS entropy seeding via `std.sys.Random` when requested).
+  - Period $2^{256} - 1 \gg D$, with O(1) `.jump()` and `.long_jump()` for non-overlapping parallel worker streams.
 - **Unbiased Uniform Sampling of `id` in `0..D-1`**:
-  - Must have **zero modulo bias** (naive `rand_u128() % D` is forbidden).
-  - Use bit-masked rejection sampling over $2^{\lceil \log_2 D \rceil}$ (for 4×13, mask to 96 bits and reject if `r >= D`: **67.7% acceptance on first draw**, expected 1.48 draws, **zero 128-bit division**; always $> 50\%$ acceptance for any `DealShape`).
+  - Zero modulo bias (`rand_u128() % D` is forbidden).
+  - Uses bit-masked rejection sampling over $2^{\lceil \log_2 D \rceil}$: for 4×13, mask to 96 bits and reject if `r >= D` (**67.7% acceptance on first draw**, expected ~1.48 draws, **zero 128-bit division**; always $> 50\%$ acceptance for any `DealShape`).
 - **Two Dealing Modes**:
-  1. **Indexed Deal (`random_deal_with_id`)**: samples uniform `id` in `0..D-1` and unranks it, returning `(Deal, U128)` so any simulated deal can be logged, deduplicated, stratified, or replayed from its `U128` ID.
-  2. **Fast Unindexed Deal (`random_deal_fast`)** (inferred): optional direct Fisher-Yates / bit-level shuffle using the same 256-bit PRNG for maximum throughput when Deal IDs are not needed up front (caller can still call `rank(deal)` on demand to obtain the exact `U128` ID of any notable deal).
-- **Constrained / Partial Determinization Dealing (Inferred)**:
-  - Given fixed cards (e.g., own hand + already-played cards) and per-opponent suit void constraints + remaining hand sizes, sample consistent opponent hands for mid-game imperfect-information Monte Carlo (PIMC / ISMCTS).
+  1. **Indexed Deal (`random_deal_with_id`)**: samples uniform `id` in `0..D-1` and unranks it, returning `(Deal, U128)`.
+  2. **Fast Unindexed Deal (`random_deal_fast`)**: direct Fisher-Yates / bit-level dealing using the same 256-bit PRNG for maximum throughput when Deal IDs are not needed upfront (caller can call `rank(deal)` on demand).
+
+### 3.5 Mid-Game Undetermined-Card Subset Bijection (`UndeterminedSpace`)
+Given a mid-game state where it is a specific player $P$'s turn to play, the library computes the exact set of all consistent arrangements of the undetermined cards among the 3 opponents $(A, B, C)$ and provides an exact, contiguous bijection over `0..D_sub-1`.
+
+#### Hard Logical Constraints Extracted
+1. **Played cards**: all cards played in completed tricks and the current trick.
+2. **Active player's hand**: all cards currently held by $P$.
+3. **Known passed cards (Hearts)**: if passing occurred this hand, any of the 3 cards $P$ passed to `pass_recipient` that `pass_recipient` has not yet played are **fixed** in `pass_recipient`'s hand (removed from the undetermined pool and subtracted from `pass_recipient`'s unknown count).
+4. **Opponent remaining card counts**: exact unknown counts $(n_A, n_B, n_C)$ summing to $|U|$.
+5. **Suit voids from failing to follow suit**: whenever opponent $X$ fails to follow a led suit $s$, $X$ cannot hold any remaining card of suit $s$.
+6. **Voids from forced broken-suit leads**:
+   - In Hearts, if opponent $X$ leads a Heart before Hearts are broken, $X$ must hold **only** Hearts (void in Clubs, Diamonds, and Spades).
+   - In Spades, if opponent $X$ leads a Spade before Spades are broken, $X$ must hold **only** Spades (void in Clubs, Diamonds, and Hearts).
+7. **Hearts Trick-1 penalty-only discard deduction**:
+   - Under `no_points_on_trick_one`, if opponent $X$ is void in Clubs on Trick 1 and plays a Heart or `Q♠`, $X$'s remaining hand on Trick 1 contained **only penalty cards** — meaning $X$ is void in Clubs, Diamonds, and all non-`Q♠` Spades (while still eligible to hold `Q♠` and Hearts).
+
+#### Game-Agnostic Exact Solver & Algorithm (in `cards.deal`)
+- **Per-card eligibility representation**: Every undetermined card $c \in U$ has a 3-bit eligibility mask $m(c) \in \{1..7\}$ indicating which subset of the 3 opponents $\{A, B, C\}$ may legally hold $c$.
+  - This single abstraction uniformly handles suit voids, fixed cards, Trick-1 `Q♠`/penalty-only deductions, and any future per-card exclusion constraint!
+- **4-Group Mask DP**:
+  - Cards with `m(c) == 0`: impossible ($D_{\text{sub}} = 0$).
+  - Cards with 1 bit set (`1, 2, 4`): uniquely forced to that single opponent; assigned deterministically and subtracted from that opponent's remaining quota (if any quota goes negative, $D_{\text{sub}} = 0$).
+  - All remaining undetermined cards partition into **at most 4 groups**:
+    - $U_{AB}$ (mask `011`), $U_{AC}$ (mask `101`), $U_{BC}$ (mask `110`), and $U_{ABC}$ (mask `111`).
+  - Dynamic programming over `(stage, rA, rB)` with `rA <= nA <= 13`, `rB <= nB <= 13`:
+    - Stage 3 ($U_{ABC}$): closed-form $\binom{|U_{ABC}|}{r_A}\binom{|U_{ABC}|-r_A}{r_B}$ (no transition loop).
+    - Stages 2, 1, 0 ($U_{BC}, U_{AC}, U_{AB}$): simple **1D** loops of length $\le 14$ (no 2D transition loops anywhere!).
+    - Every intermediate value for $\le 39$ undetermined cards is strictly bounded by $\frac{39!}{(13!)^3} = 84,478,098,072,866,400 < 2^{57}$ — fits natively in `u64` with zero overflow risk (exposed as `U128` at the public API boundary for uniformity).
+    - Entire DP table is stack-allocated (`@derive(Copy)`, zero heap allocations) and builds in ~microseconds per decision point.
+- **API on `UndeterminedSpace`**:
+  - `UndeterminedSpace.build(fixed: [CardSet; 3], need: [u8; 3], allowed: [CardSet; 3]) -> UndeterminedSpace` (game-agnostic)
+  - `HeartsState.undetermined_space(state, seat: Seat) -> UndeterminedSpace` (extracts all 7 constraints automatically)
+  - `SpadesState.undetermined_space(state, seat: Seat) -> UndeterminedSpace` (extracts all Spades constraints automatically)
+  - `count() -> U128` (exact $D_{\text{sub}}$; `0` if constraints are contradictory)
+  - `unrank(id: U128) -> [CardSet; 3] fails { DealOutOfRange }` (exact bijection `0..D_sub-1 -> OpponentHands`, including fixed cards)
+  - `rank(hands: [CardSet; 3]) -> U128 fails { InvalidDeal }` (exact inverse)
+  - `sample(mut rng: Xoshiro256) -> ([CardSet; 3], U128)` (zero-rejection, zero-bias uniform sample over `0..D_sub-1`)
+  - **Automatic exhaustive mode**: when `D_sub <= rollout_budget` (common in Tricks 8–13), callers and the rollout engine can iterate `id` from `0` to `D_sub - 1` directly for **exact full-world evaluation** instead of random sampling!
 
 ---
 
 ## 4. Game State Data Structures & Engine Architecture
 
 ### 4.1 Design Principles
-- **Value-semantic, zero-allocation states**: All game state structs derive `Copy` and contain only fixed-size primitive/array fields (`CardSet`, `u8`, `u16`, `i32`, `bool`, `U128`). Cloning a state for tree search or rollout branching is a single stack copy with zero heap allocations.
-- **Cache-line awareness**: Keep single-hand states compact (target $\le 128$ bytes, ideally $\le 96$ bytes) so thousands of states stay hot in L1/L2 cache.
+- **Lean, `@derive(Copy)` value-semantic states**: All game state structs contain only fixed-size primitive/array fields (`CardSet`, `u8`, `u16`, `i32`, `bool`). Cloning a state for mid-game rollouts or tree search is a fast stack copy with **zero heap allocations**.
+- **`deal_id` stored alongside, not inside hot state (Confirmed)**: `HeartsState` and `SpadesState` omit `deal_id: U128` to keep hot simulation states maximally compact (~64–96 bytes, 1–2 cache lines). Deal IDs live alongside states in `DealRecord` / `ReplayLog` / simulation wrappers.
 - **Rules vs. Policy separation**:
-  - **Game state / engine** owns rules, legality checks, state transitions, trick resolution, and scoring.
-  - **Player policies** receive a read-only view of the state + legal move mask (`CardSet` or legal bids/passes) and return a chosen action.
-- **Imperfect-information safety (Inferred)**:
-  - Provide a `PlayerView` (observation struct) exposing **only** information legally visible to the acting seat (own hand, current trick, past played cards / card history, public scores, bids, broken-suit flags, tracked voids), preventing policies from accidentally leaking opponents' hidden hands.
-  - Also allow omniscient/perfect-information policies (receiving full `GameState`) for double-dummy analysis and cheating-oracle upper-bound benchmarks.
+  - **Game engine** owns rules, legality, state transitions, constraint tracking, trick resolution, and scoring.
+  - **Player policies** receive a read-only `PlayerView` (imperfect information) or full `GameState` (perfect information / oracle) plus legal move mask (`CardSet`) and return a chosen action.
+- **Imperfect-information safety**: `PlayerView` exposes only information legally visible to the acting seat (own hand, current trick, played cards, public scores/bids, broken-suit flags, tracked voids, and in Hearts the cards that seat passed), preventing accidental hand leakage.
 
-### 4.2 Common Game Lifecycle & Interface
-Every trick-taking game module follows a consistent, ergonomic Blood API pattern:
-- `from_deal(deal: Deal, rules: Rules) -> HandState` / `from_deal_id(id: U128, rules: Rules) -> HandState`
-- `phase(state) -> Phase` (e.g., `Passing` / `Bidding` / `Playing` / `HandOver` / `MatchOver`)
+### 4.2 Common Game Lifecycle & Replay
+Every trick-taking game module provides a consistent API:
+- `from_deal(deal: Deal, rules: Rules) -> HandState`
+- `phase(state) -> Phase` (`Passing` / `Bidding` / `Playing` / `HandOver` / `MatchOver`)
 - `current_seat(state) -> Seat`
 - `legal_moves(state) -> CardSet` (O(1) bitwise computation, zero allocations)
-- `apply_play(mut state, card: Card) fails { IllegalMove }` (plus an unchecked/contract-guarded fast path `apply_play_legal` for hot rollouts where the move came directly from `legal_moves`)
+- `apply_play(mut state, card: Card) fails { IllegalMove }` (plus `apply_play_legal` fast path for rollouts where the card came directly from `legal_moves`)
 - `is_hand_over(state) -> bool`
 - `hand_scores(state) -> [i16; 4]` (or team scores)
 - `observation(state, seat: Seat) -> PlayerView`
-- Optional compact **Replay Log** (`ActionLog`): fixed-capacity array of played cards (`[u8; 52]`) + pass/bid records + `deal_id: U128` enabling exact deterministic game replay and debugging without slowing down unlogged Monte Carlo runs.
+- `undetermined_space(state, seat: Seat) -> UndeterminedSpace`
+- Optional compact **Replay Log** (`ActionLog`): fixed-capacity `[u8; 52]` play sequence + pass/bid records + `deal_id: U128` stored alongside state for exact deterministic replay without slowing down unlogged simulations.
 
 ---
 
-## 5. Canonical Game: Hearts
+## 5. Canonical Game: 4-Player Hearts
 
-### 5.1 Standard Rules (Default Configuration)
-- **Players**: 4 seats, 13 cards each (52 cards total, 13 tricks per hand).
-- **Passing Phase** (multi-hand match):
-  - Standard 4-hand rotation: Hand 0 = Pass Left (`+1`), Hand 1 = Pass Right (`+3`), Hand 2 = Pass Across (`+2`), Hand 3 = Hold (no pass), repeating mod 4.
-  - Each player simultaneously selects 3 distinct cards from their hand (`CardSet` of popcount 3); all 4 passes are applied atomically before Trick 1.
-  - Configurable to `PassDirection.Hold` (skip passing) for single-hand Monte Carlo simulations.
+### 5.1 Rules & Confirmed Defaults
+- **Players**: 4 seats, 13 cards each, 13 tricks per hand (v1 focuses on 4-player Hearts; 3/5-player variants deferred).
+- **Passing Phase**:
+  - **Multi-hand match default**: 4-hand rotation — Hand 0 = `Left (+1)`, Hand 1 = `Right (+3)`, Hand 2 = `Across (+2)`, Hand 3 = `Hold`, repeating mod 4.
+  - **Single-hand simulation default**: `Hold` (no passing), configurable to any `PassDirection`.
+  - Each player simultaneously selects 3 distinct cards (`CardSet` with `len() == 3`); passes are applied atomically before Trick 1.
+  - `HeartsState` records `passed_cards: [CardSet; 4]` (or compact `[u8; 3]` per seat = 12 bytes) when passing occurs so `undetermined_space(seat)` knows exactly which passed cards remain unplayed in `pass_recipient`'s hand!
 - **First Trick**:
   - Holder of `2♣` must lead `2♣` on Trick 1.
-  - **No penalty cards on Trick 1** (default): Hearts and `Q♠` cannot be played on Trick 1 unless the player's entire hand consists solely of penalty cards (in which case any card is legal). Configurable via `HeartsRules`.
+  - **No penalty cards on Trick 1** (default `no_points_on_trick_one: true`): Hearts and `Q♠` cannot be played on Trick 1 unless the player holds **only** penalty cards (in which case any card is legal).
 - **Following Suit & Breaking Hearts**:
-  - Players must follow the led suit if holding any card of that suit.
-  - When void in the led suit, any card may be discarded (subject to the Trick 1 rule above).
+  - Must follow the led suit if able.
   - Hearts cannot be led until Hearts are broken, unless the leader holds **only** Hearts.
-  - Playing any Heart breaks Hearts; configurable whether discarding `Q♠` also breaks Hearts (`queen_breaks_hearts: bool`, default configurable — see Open Question #2).
+  - **`Q♠` breaks Hearts by default (Confirmed)**: `queen_breaks_hearts: true` (configurable). Playing any Heart or `Q♠` sets `hearts_broken = true`.
 - **Trick Resolution**:
-  - No trump suit; the highest card of the **led suit** wins the trick.
-  - Winner collects any penalty cards in the trick and leads the next trick.
+  - No trump suit; highest card of the led suit wins the trick and leads next.
 - **Scoring**:
-  - Each Heart = `1` point; `Q♠` = `13` points (26 total points per hand).
-  - **Shooting the Moon**: if one player takes all 26 penalty points in a hand, either:
-    - `AddToOpponents` (standard default): shooter gets `0`, each of the 3 opponents gets `+26`.
-    - `SubtractFromShooter` (configurable option): shooter gets `-26`, opponents get `0`.
-  - **Optional Jack of Diamonds (`J♦ = -10`)**: disabled by default, toggleable via `HeartsRules.jack_of_diamonds`. (Clarify interaction with Shooting the Moon if enabled.)
+  - Each Heart = `1` pt; `Q♠` = `13` pts (26 total points/hand).
+  - **Shooting the Moon**: taking all 26 penalty points gives `0` to shooter and `+26` to each opponent (`MoonScoring.AddToOpponents`, default) or `-26` to shooter (`MoonScoring.SubtractFromShooter`, configurable).
+  - **Optional Jack of Diamonds (`J♦ = -10`)**: disabled by default (`jack_of_diamonds: false`).
 - **Match Play**:
-  - Multi-hand match continues until at least one player reaches or exceeds `target_score` (default `100`).
-  - Lowest cumulative score wins (with clean tie handling).
+  - Continues until at least one player reaches `target_score` (default `100`); lowest cumulative score wins.
 
 ### 5.2 `HeartsState` Data Structure
-- **Single-hand `HeartsState`** (`@derive(Copy)`):
+- **Single-hand `HeartsState`** (`@derive(Copy)`, no `deal_id` inside):
   - `hands: [CardSet; 4]` (32 bytes)
-  - `played: CardSet` (8 bytes — union of all cards played so far)
-  - `voids: [u8; 4]` (4 bytes — 4-bit suit void mask per seat, updated whenever a player fails to follow suit)
+  - `played: CardSet` (8 bytes)
+  - `voids: [u8; 4]` (4 bytes — 4-bit suit void mask per seat)
+  - `penalty_only_trick1: u8` (1 byte — 4-bit mask of seats proven to hold only penalty cards on Trick 1)
+  - `passed_out: [[u8; 3]; 4]` (12 bytes — the 3 card indices each seat passed, if `pass_dir != Hold`, enabling exact passed-card knowledge in `undetermined_space`)
   - `trick: Trick` (~12 bytes)
-  - `points_taken: [u8; 4]` (4 bytes — penalty points collected this hand per seat)
-  - `phase: HeartsPhase`, `turn: Seat`, `trick_no: u8`, `hearts_broken: bool`, `pass_dir: PassDirection`
-  - `deal_id: U128` (optional or stored alongside in `DealRecord` to keep hot state even tighter — see Open Question #3)
-  - `rules: HeartsRules` (compact bitflags / 1–2 bytes)
+  - `points_taken: [u8; 4]` (4 bytes)
+  - `phase: HeartsPhase`, `turn: Seat`, `trick_no: u8`, `hearts_broken: bool`, `pass_dir: PassDirection`, `rules: HeartsRules`
 - **Multi-hand `HeartsMatchState`** (`@derive(Copy)`):
   - Cumulative `scores: [i16; 4]`, `hand_no: u16`, `rules: HeartsRules`, current `HeartsState`.
 
 ---
 
-## 6. First-Class Game: Spades
+## 6. First-Class Game: 4-Player Spades
 
-### 6.1 Standard Rules (Default Configuration)
-- **Players & Partnerships**: 4 seats in 2 fixed partnerships: Team 0 = Seats `{0, 2}` (North/South), Team 1 = Seats `{1, 3}` (East/West); 13 cards each.
+### 6.1 Standard Rules & Defaults
+- **Players & Partnerships**: 4 seats in 2 fixed partnerships — Team 0 `{0, 2}` (N/S), Team 1 `{1, 3}` (E/W); 13 cards each.
 - **Dealer & Lead Rotation**: Dealer rotates clockwise each hand; seat left of dealer bids first and leads Trick 1.
 - **Bidding Phase**:
-  - Each player sequentially bids `0` (Nil) through `13`, or optional `BlindNil` (configurable via `SpadesRules.allow_blind_nil`).
+  - Sequential bids `0` (Nil) through `13`, plus optional `BlindNil` (`allow_blind_nil: bool`).
   - Partnership contract = sum of non-nil bids of the two partners.
 - **Trick Play**:
-  - Must follow led suit if able.
-  - **Spades are always trump**.
-  - Cannot lead Spades until Spades are broken (a Spade has been played as a trump/discard on a prior trick), unless holding only Spades. (Configurable `must_break_spades: bool`, default `true`.)
-  - Trick winner: highest Spade played if any Spade is in the trick; otherwise highest card of the led suit.
+  - Must follow led suit if able. **Spades are always trump**.
+  - Cannot lead Spades until Spades are broken (default `must_break_spades: true`), unless holding only Spades.
+  - Trick winner: highest Spade if any Spade was played; otherwise highest card of led suit.
 - **Scoring**:
-  - **Partnership Contract** (non-nil bids combined):
-    - If `team_tricks >= team_bid`: score `+(10 * team_bid) + overtricks`, and add `overtricks` to `team_bags`.
-    - If `team_tricks < team_bid`: score `-(10 * team_bid)` (set).
-  - **Nil / Blind Nil**:
-    - Nil taking `0` tricks: `+100`; taking $\ge 1$ tricks: `-100`.
-    - Blind Nil taking `0` tricks: `+200`; taking $\ge 1$ tricks: `-200`.
-    - Configurable whether failed Nil tricks count toward the partner's contract or as bags (`nil_tricks_count_as_bags`).
-  - **Sandbagging Penalty**: whenever `team_bags >= 10`, subtract `100` points and reduce `team_bags` by `10` (configurable `bag_penalty_threshold`, default `10`).
+  - Contract made (`team_tricks >= team_bid`): `+(10 * team_bid) + overtricks`, plus `overtricks` added to `team_bags`.
+  - Contract set (`team_tricks < team_bid`): `-(10 * team_bid)`.
+  - Nil: `+100` (0 tricks) / `-100` ($\ge 1$ tricks); Blind Nil: `+200` / `-200`. Configurable `nil_tricks_count_as_bags`.
+  - Sandbagging penalty: `-100` for every `10` accumulated bags (configurable `bag_penalty_threshold`).
 - **Match Play**:
-  - Continues until a team reaches `target_score` (default `500`, configurable e.g. `250`/`300`) or drops below optional `min_score` floor (e.g. `-200`), with tie-breaker hand if both teams cross `target_score` tied.
+  - Continues until a team reaches `target_score` (default `500`) or drops below optional `min_score` floor (e.g. `-200`), with tie-breaker hand if tied above target.
 
 ### 6.2 `SpadesState` Data Structure
-- **Single-hand `SpadesState`** (`@derive(Copy)`):
+- **Single-hand `SpadesState`** (`@derive(Copy)`, no `deal_id` inside):
   - `hands: [CardSet; 4]`, `played: CardSet`, `voids: [u8; 4]`
   - `trick: Trick`, `bids: [SpadesBid; 4]`, `tricks_won: [u8; 4]`
-  - `phase: SpadesPhase`, `dealer: Seat`, `turn: Seat`, `trick_no: u8`, `spades_broken: bool`
-  - `rules: SpadesRules`
+  - `phase: SpadesPhase`, `dealer: Seat`, `turn: Seat`, `trick_no: u8`, `spades_broken: bool`, `rules: SpadesRules`
 - **Multi-hand `SpadesMatchState`** (`@derive(Copy)`):
   - `team_scores: [i32; 2]`, `team_bags: [u8; 2]`, `hand_no: u16`, `rules: SpadesRules`, current `SpadesState`.
 
 ---
 
-## 7. Extensibility to Other 52-Card Games (Inferred)
+## 7. Extensibility to Other 52-Card Games
 
-To ensure the library genuinely serves a variety of card games without forcing Hearts/Spades assumptions into the core:
 - **Layer 1 (`cards.core`)**: `Suit`, `Rank`, `Card`, `CardSet`, `CardList`/`Deck`, `Seat` — completely game-agnostic.
-- **Layer 2 (`cards.deal` & `cards.rng`)**: `Xoshiro256`, `DealShape`, `Deal`, `unrank`/`rank` over `U128`, unbiased random dealing, constrained determinization — works for any 52-card partition.
-- **Layer 3 (`cards.trick`)**: reusable `Trick`, follow-suit legality helpers, trick-winner evaluation (trump and no-trump), void tracking — directly reusable for **Bridge**, **Whist**, **Oh Hell / Contract Whist**, **Euchre-style** trick games, etc.
-- **Layer 4 (`cards.hearts`, `cards.spades`, ...)**: game-specific states, rules, phases, scoring, and baseline policies built cleanly on Layers 1–3.
-- **Layer 5 (`cards.sim`)**: parallel Monte Carlo runner and statistical accumulators parameterized over generic simulation kernels/outcomes so any game can run concurrently at full speed.
+- **Layer 2 (`cards.rng` & `cards.deal`)**: `Xoshiro256++`, `DealShape`, `Deal`, `U128` mixed-radix bijection (`rank`/`unrank`), unbiased random dealing, and `UndeterminedSpace` (exact mask-group DP bijection).
+- **Layer 3 (`cards.trick`)**: reusable `Trick`, follow-suit & trump resolution helpers, void tracking — directly reusable for Bridge, Whist, Oh Hell, etc.
+- **Layer 4 (`cards.hearts`, `cards.spades`, ...)**: game-specific states, rules, observations, constraint extractors, and policies.
+- **Layer 5 (`cards.sim`)**: multithreaded Monte Carlo runner, mid-game rollout evaluator, statistical accumulators, and benchmarks.
+- **Layer 6 (`cards.cli`)**: small CLI simulation runner binary.
 
 ---
 
-## 8. Monte Carlo Simulation & Multithreading
+## 8. Monte Carlo Simulation, Mid-Game Rollouts & Multithreading
 
 ### 8.1 Multithreaded Execution Model
 - Built on Blood's `std.tasks.PoolTasks` (`par_for_chunks_mut` / `par_map_dynamic` / `scope`), automatically scaling to `std.tasks.Tasks.width()` and honoring `BLOOD_THREADS`.
 - **Zero lock contention in hot loops**:
-  - Work is partitioned into coarse chunks (configurable chunk size or automatic work-stealing via `par_map_dynamic` for variable-length multi-hand matches).
-  - Each chunk/worker operates exclusively on local stack state (`Rng`, `GameState`, local `SimStats` accumulator).
-  - Per-worker shared output slots (if any) are padded with `std.sync.CachePadded<T>` / `@align(128)` to eliminate false sharing.
-  - Partial accumulators are reduced once after parallel completion.
+  - Partition work into coarse chunks (or `par_map_dynamic` for variable-length multi-hand matches).
+  - Each chunk operates exclusively on local stack state (`Xoshiro256`, `GameState`, local stats accumulator); pad any per-worker shared slots with `std.sync.CachePadded<T>` / `@align(128)`.
+  - Reduce partial accumulators once at completion.
 - **Deterministic Reproducibility**:
-  - Given the same `master_seed`, `num_trials`, and chunk/trial seeding scheme (deriving per-chunk or per-trial RNG streams deterministically from `(master_seed, chunk_index)` rather than OS thread scheduling order), the simulation produces **bit-identical** aggregate results regardless of thread count or thread interleaving.
-  - Unit tests can run the exact same simulation code under `std.tasks.Tasks.Deterministic` as well as `std.tasks.PoolTasks`.
+  - Per-chunk / per-trial RNG streams derived deterministically from `(master_seed, chunk_index)` (via SplitMix64 / `.jump()`) so aggregate results are **bit-identical** across thread counts and thread scheduling orders.
+  - Runs identically under `std.tasks.Tasks.Deterministic` in tests and `std.tasks.PoolTasks` in production.
 
-### 8.2 Supported Monte Carlo Workloads (Inferred)
+### 8.2 Two Core Simulation Modes
 1. **Batch Full-Hand / Full-Match Simulation**:
-   - Run `N` independent hands or matches from random deals (via `U128` deal sampling or fast shuffle), or over a caller-supplied list/range of `U128` Deal IDs (enabling paired/common-random-numbers A/B comparison of two strategies on the **exact same deals**!).
-   - Track rich summary statistics without storing every game in RAM:
-     - Games/hands completed, per-seat / per-team win counts, mean & variance (Welford's online algorithm) of scores, score histograms, Hearts moon-shoot counts, Spades nil/set/bag-penalty counts, and optional capture of extreme/notable `U128` Deal IDs.
-2. **In-Game Rollout / Determinization Engine**:
-   - Starting from a mid-game `GameState` (or `PlayerView` + determinized hidden hands), evaluate each legal candidate action by running `K` rollouts (single-threaded or parallel across actions/trials) and returning per-action expected value / score statistics.
-   - Supports **Common Random Numbers (CRN)**: evaluating all candidate moves against the same determinized worlds to drastically reduce variance.
+   - Simulate `N` independent hands or matches from unbiased `U128` random deals, fast shuffles, or a caller-supplied range/list of `U128` Deal IDs (enabling paired Common Random Numbers A/B comparisons on identical deals).
+   - Collect online summary statistics (counts, win rates, Welford mean & variance, score histograms, Hearts moon-shoot rates, Spades nil/set/bag rates).
+2. **Mid-Game Rollout / Determinization Engine**:
+   - Given a mid-game state and active seat `P`:
+     1. Build `space = state.undetermined_space(P)` (exact `D_sub` and bijection `0..D_sub-1`).
+     2. If `D_sub <= rollout_budget`: evaluate **exhaustively** over every `id` in `0..D_sub-1`!
+     3. Otherwise: sample `K` zero-rejection, uniformly distributed worlds from `0..D_sub-1` using `space.sample(rng)`.
+     4. Using **Common Random Numbers (CRN)**, evaluate every legal move in `legal_moves(state)` across the same sampled/enumerated worlds (parallelizable across worlds via `PoolTasks`) and return per-move expected score, win rate, and standard error.
 
-### 8.3 Built-In Baseline Policies (Inferred)
-- **Random Policy**: picks uniformly at random from `legal_moves(state)` using `CardSet.nth_card(rng.below(legal.len()))` — zero allocations, O(1).
-- **Fast Heuristic Policies** (for realistic rollouts and benchmarking):
-  - **Hearts Heuristic**: simple, fast rule-based pass & play policy (e.g., pass high Spades/Hearts/Aces, duck tricks when safe, dump `Q♠` or high Hearts when void, avoid taking penalty cards unless attempting moon).
-  - **Spades Heuristic**: basic hand-strength bidding (high Spades, Aces, Kings, short-suit trumps) + simple trump/follow-suit play.
-- **Custom Policy Hook**: clean callback / strategy interface so callers can plug in custom policies, pit Policy A vs. Policy B across seats, or evaluate seat-symmetric matchups.
+### 8.3 Built-In Baseline Policies
+- **Uniform Random Policy**: picks uniformly from `legal_moves(state)` via `CardSet.nth_card(rng.below(legal.len()))` — zero allocations.
+- **Fast Heuristic Policies**:
+  - **Hearts Heuristic**: fast rule-based passing & play policy (dump `Q♠`/high Hearts when void, duck tricks when safe, play low under lead, track moon defense/attempts).
+  - **Spades Heuristic**: hand-strength bidding + basic trump/follow-suit play.
+- **Custom Policy Hook**: allows callers to plug in custom strategies and pit policies against each other across seats.
+
+### 8.4 Small CLI Simulation Runner (`cards.cli`)
+- Built with Blood's `@derive(cli.Command)` (`cli` package in `std`):
+  - Select game (`--game hearts|spades`), mode (`--mode hand|match|rollout`), trials (`--trials N`), master seed (`--seed S`), policy matchup (`--policy random|heuristic`), thread count (via `BLOOD_THREADS` or `--threads`), optional specific `--deal-id <U128>` to inspect/simulate/replay a single deal.
+  - Prints clean summary statistics (throughput in hands/sec, win rates, mean/stddev scores, moon-shoot / nil rates, elapsed wall time).
 
 ---
 
@@ -264,82 +295,77 @@ To ensure the library genuinely serves a variety of card games without forcing H
 
 ### 9.1 Hot-Path Guarantees
 - **Zero heap allocations** inside:
-  - PRNG stepping & unbiased `U128` sampling
-  - `unrank` / `rank` and fast dealing
-  - `legal_moves`, `apply_play`, trick resolution, and scoring
-  - Full single-hand Hearts & Spades simulation loops
-  - Enforced via automated tests wrapped with Blood's `@budget(max_heap_allocs: 0)`!
-- **Minimal branching & cache efficiency**:
-  - `const` lookup tables (binomial coefficients, suit masks, point values) kept read-only so Blood places them directly in `.rodata` without stack copies.
-  - `@overflow(wrap)` applied strictly to PRNG / bit-mixing functions; checked arithmetic preserved elsewhere unless profiling identifies a measurable bottleneck.
+  - `Xoshiro256` stepping & unbiased `U128` sampling
+  - Full-deal mixed-radix `unrank` / `rank` and fast dealing
+  - `UndeterminedSpace.build`, `unrank`, `rank`, and `sample`
+  - `legal_moves`, `apply_play`, trick resolution, scoring, and full single-hand Hearts/Spades simulations
+  - Enforced by automated tests wrapped with `@budget(max_heap_allocs: 0)`.
+- **Cache-friendly layout & `.rodata` tables**:
+  - Read-only `const` binomial tables (`C(n, k)` up to `n = 52`), suit masks, and card point tables live in `.rodata` without stack copies.
+  - `@overflow(wrap)` isolated to PRNG / bit-mixing routines; checked arithmetic retained elsewhere unless profiling justifies targeted wrapping.
 
-### 9.2 Built-In Benchmarking & Profiling
-- Provide `blood bench` suites (`bench_*` functions) covering:
-  - `unrank(id)` and `rank(deal)` throughput (deals/sec).
-  - Unbiased random deal generation (indexed and fast-shuffle) throughput.
-  - Full 13-trick Hearts hand simulation (random policy and heuristic policy) throughput (hands/sec, single-thread).
-  - Full 13-trick Spades hand simulation throughput.
-- Provide a multithreaded scaling benchmark/runner measuring aggregate hands/sec across `1, 2, 4, ..., N` cores (targeting near-linear scaling up to physical core count).
-- Compatible with `blood build --opt 3 --lto thin` and `BLOOD_CPU=native` for maximum release throughput.
+### 9.2 Benchmarks & Profiling
+- `blood bench` suites (`bench_*`) measuring:
+  - Full-deal `unrank` and `rank` throughput (deals/sec).
+  - Unbiased random deal generation throughput.
+  - `UndeterminedSpace.build` latency and `UndeterminedSpace.unrank` throughput.
+  - Single-thread Hearts & Spades full-hand simulation throughput (random and heuristic).
+- CLI / benchmark harness for multi-core scaling across `1..N` threads (`blood build --opt 3 --lto thin` with `BLOOD_CPU=native`).
 
 ---
 
 ## 10. Correctness, Verification & Quality Bar
 
 ### 10.1 Automated Test Suite
-- **Combinatorics & Bijection Verification**:
+- **Full-Deal Combinatorics & Bijection**:
   - Exact verification of `D` against known decimal/hex constants for `4×13`, `3×17+1`, `5×10+2`, `2×26`, `10/10/32`.
-  - **Exhaustive bijection test** on small decks (e.g., 8 cards dealt `2/2/2/2` = 2,520 deals, and 12 cards dealt `3/3/3/3` = 369,600 deals): enumerate every `id` in `0..D-1`, verify uniqueness, validity, conservation, and `rank(unrank(id)) == id`.
-  - **Property-based tests** (`std.Tape`) on full 52-card deals: random `id` in `0..D-1` round-trips through `rank(unrank(id)) == id`; boundary tests at `0`, `1`, `D-2`, `D-1`, and rejection at `D` and `U128.MAX`.
-  - **Statistical uniformity test**: verify marginal card-to-seat frequencies and pair co-occurrence across large random samples stay within expected $\chi^2$ bounds.
-- **Game Rules & Edge-Case Tests**:
-  - Hearts: `2♣` mandatory lead, Trick 1 no-blood rule + all-penalty-hand exception, breaking Hearts (and `Q♠` breaking toggle), forced Hearts lead when holding only Hearts, Shooting the Moon (both scoring modes), `J♦` variant, 4-hand pass rotation, multi-hand match termination & tie handling, 26-point conservation invariant on every hand.
-  - Spades: sequential bidding, Nil / Blind Nil success & failure, making vs. setting contracts, bag accumulation & 10-bag `-100` rollover (including multiple rollovers), trump resolution vs. led-suit resolution, Spades-broken lead restriction, match termination.
-- **Zero-Allocation Tests**: `@budget(max_heap_allocs: 0)` wrappers verifying zero heap allocations on dealing, unranking, ranking, and full hand simulations.
-- **Concurrency & Determinism Tests**:
-  - Same seed produces identical results across `BLOOD_THREADS=1` vs. multi-threaded `PoolTasks`.
-  - Deterministic test coverage under `std.tasks.Tasks.Deterministic`.
-- **Blood Finish Gate**: clean `blood test`, `blood check`, and `blood lint` with zero warnings/errors.
+  - **Exhaustive bijection tests** on small decks (`2/2/2/2` = 2,520 deals; `3/3/3/3` = 369,600 deals): enumerate every `id` in `0..D-1`, verify uniqueness, validity, conservation, and `rank(unrank(id)) == id`.
+  - **Property-based tests** (`std.Tape`) on 52-card deals: random `id` in `0..D-1` round-trips `rank(unrank(id)) == id`; boundary tests at `0`, `1`, `D-2`, `D-1`, and rejection at `D` and `U128.MAX`.
+  - **Statistical uniformity test**: marginal card-to-seat frequency $\chi^2$ check on random deals.
+- **Mid-Game `UndeterminedSpace` Verification**:
+  - **Brute-force equivalence tests** on constrained small hands (arbitrary 3-bit per-card masks, forced single-seat cards, multiple voids, inconsistent `D_sub == 0` cases): verify exact `D_sub`, exhaustive uniqueness of `unrank(0..D_sub-1)`, exact inverse `rank(unrank(id)) == id`, and every generated arrangement satisfies all constraints.
+  - **Game-integration deduction tests**:
+    - Hearts known passed cards fixed in recipient's hand until played.
+    - Hearts Trick-1 penalty-only discard excludes Clubs, Diamonds, and non-`Q♠` Spades while still allowing `Q♠` and Hearts.
+    - Forced broken-suit leads (Hearts & Spades) deduce voids in all 3 other suits.
+    - True hidden opponent hands from any real simulated game ALWAYS satisfy `space.rank(actual_opponents)` without error (the real world is ALWAYS inside the subset!).
+- **Hearts & Spades Rules & Edge Cases**:
+  - Hearts: `2♣` mandatory lead, Trick 1 no-blood + all-penalty exception, `Q♠` breaking Hearts, forced Hearts lead, Shooting the Moon (both modes), `J♦` variant, 4-hand pass rotation, 26-point conservation, match termination.
+  - Spades: bidding, Nil/Blind Nil success & failure, making vs. setting contracts, 10-bag `-100` rollover, trump vs. led-suit resolution, Spades-broken lead restriction, match termination.
+- **Zero-Allocation Tests**: `@budget(max_heap_allocs: 0)` wrappers for dealing, full-deal bijection, `UndeterminedSpace`, and full-hand simulations.
+- **Concurrency & Determinism Tests**: bit-identical results across `BLOOD_THREADS=1` vs. multi-threaded `PoolTasks`, plus `std.tasks.Tasks.Deterministic` tests.
+- **Blood Finish Gate**: clean `blood test`, `blood check`, `blood lint`, and `blood build`.
 
 ---
 
-## 11. Proposed Blood Package Layout
+## 11. Package Layout
 
 ```text
 cards/
-├── package.blood          # Package manifest (depends on first-party `uint`)
+├── package.blood          # Package manifest (depends on first-party `uint`, CLI entry)
 ├── requirements.md        # This specification
 └── src/
     ├── core/              # Suit, Rank, Card, CardSet, CardList, Seat
     ├── rng/               # Xoshiro256++ (256-bit state, jumpable, unbiased U128)
-    ├── deal/              # DealShape, Deal, U128 bijection (rank/unrank), random & constrained deals
+    ├── deal/              # DealShape, Deal, mixed-radix U128 bijection, UndeterminedSpace DP solver
     ├── trick/             # Reusable Trick state, follow-suit & trump resolution helpers
-    ├── hearts/            # HeartsRules, HeartsState, HeartsMatchState, PlayerView, policies
-    ├── spades/            # SpadesRules, SpadesState, SpadesMatchState, PlayerView, policies
-    └── sim/               # Multithreaded Monte Carlo runner, Welford stats, rollout evaluator, benchmarks
+    ├── hearts/            # 4-player Hearts rules, state, match state, PlayerView, constraint extractor, policies
+    ├── spades/            # 4-player Spades rules, state, match state, PlayerView, constraint extractor, policies
+    ├── sim/               # Multithreaded Monte Carlo runner, mid-game rollout evaluator, Welford stats, benchmarks
+    └── cli/               # Small CLI simulation runner binary
 ```
 
 ---
 
-## 12. Open Questions for Your Review
+## 12. Confirmed Design Decisions & Development Workflow
 
-Please let me know your preferences on these points before we begin implementation:
-
-1. **Bijective Deal Numbering Algorithm (`0..D-1` ↔ Deal)**:
-   - **Option A (Recommended for speed)**: **Mixed-radix combinadic** — decomposes `id` with just two `U128 / u64` divisions (`C(26,13)` and `C(39,13)`), then runs all 3 hand unrankings in pure `u64` arithmetic + an L1-cached Pascal's triangle. Simplest to generalize to arbitrary `DealShape`s and fastest per deal.
-   - **Option B**: **Pavlicek's standard Bridge Deal Numbering** — card-by-card multinomial recursion; matches external Bridge deal numbering tools, but does 128-bit arithmetic inside the 52-card loop (slower unless heavily optimized).
-   - Which do you prefer?
-
-2. **Default Hearts Rule Details**:
-   - Does discarding `Q♠` break Hearts by default, or only playing a Heart?
-   - For single-hand Monte Carlo runs, should the default be **no passing** (`Hold`) while multi-hand matches default to **Left / Right / Across / Hold**?
-   - Do you want **3-player** and **5-player** Hearts supported in v1, or 4-player Hearts first (with `DealShape` already supporting arbitrary partitions)?
-
-3. **`deal_id: U128` Placement**:
-   - Should `HeartsState` / `SpadesState` store `deal_id: U128` directly inside the state struct (+16 bytes per state), or keep hot `GameState` as lean as possible and hold `deal_id` in an enclosing `Deal` / `MatchRecord` / `ReplayLog`?
-
-4. **Deliverable Scope**:
-   - Library-only (`--lib`) + `blood bench` benchmarks, or should we also include a small CLI benchmark/simulation runner binary (e.g., `blood run -- --game hearts --trials 1000000 --seed 42`)?
-
-5. **Monte Carlo Focus**:
-   - Are you primarily running **full-game/full-hand batch simulations** (evaluating strategies/rules over millions of deals), **in-game determinized rollouts / ISMCTS** (deciding the best card to play from a mid-game position), or **both**?
+| Topic | Confirmed Decision |
+|---|---|
+| Full-deal bijection (`0..D-1`) | Fast mixed-radix combinadic (`2` `U128 / u64` divisions + pure `u64` inner loop + `.rodata` Pascal's triangle) |
+| Hearts `Q♠` breaks Hearts | Yes by default (`queen_breaks_hearts: true`, configurable) |
+| Hearts passing | Multi-hand matches default to Left/Right/Across/Hold; single-hand runs default to `Hold` (configurable) |
+| Hearts player count | 4-player Hearts in v1; 3/5-player variants deferred |
+| `deal_id: U128` placement | Stored alongside hot `GameState` (not inside `HeartsState`/`SpadesState`) |
+| Deliverables | Blood library + `blood bench` suites + small CLI simulation runner |
+| Mid-game subset bijection | Game-agnostic 4-group mask DP solver in `cards.deal` (`0..D_sub-1`), extracting full hard logical constraints (played cards, active hand, known passed cards, follow-suit voids, forced broken-suit leads, Trick-1 penalty-only discards) with helpers on `HeartsState` and `SpadesState` |
+| Git workflow | All changes developed on feature branches and merged into `main` via GitHub PRs |
