@@ -1,0 +1,178 @@
+namespace cards.sim
+
+priv fn near_to(a: f64, b: f64) -> bool {
+    a - b < 1e-9 && b - a < 1e-9
+}
+
+// A Hearts position early in trick 12, with few arrangements left.
+priv fn late_hearts(seed: u64) -> cards.hearts.HeartsState {
+    let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(seed))
+    let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+    while st.trick_no < 11 { st.apply_play_legal(cards.hearts.heuristic_play(st)) }
+    st
+}
+
+priv fn early_hearts(seed: u64) -> cards.hearts.HeartsState {
+    let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(seed))
+    let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+    while st.trick_no < 3 { st.apply_play_legal(cards.hearts.heuristic_play(st)) }
+    st
+}
+
+priv fn spades_after(seed: u64, trick_no: u8) -> cards.spades.SpadesState {
+    let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(seed))
+    let st = cards.spades.SpadesState.from_deal(deal, .North, cards.spades.SpadesRules.standard())
+    while st.phase == .Bidding {
+        st.apply_bid_legal(cards.spades.heuristic_bid(st.hands[st.current_seat().index()]))
+    }
+    while st.trick_no < trick_no { st.apply_play_legal(cards.spades.heuristic_play(st)) }
+    st
+}
+
+test "rollouts do not depend on the number of threads, with the default chunks" {
+    let h = early_hearts(51)
+    let h1 = provide { std.tasks.Tasks.Deterministic } { evaluate_hearts_moves(h, 300, 9, 0, .Random) }
+    let h2 = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(h, 300, 9, 0, .Random) }
+    let h3 = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(h, 300, 9, DEFAULT_CHUNKS, .Random) }
+    assert h1 == h2 && h2 == h3
+    let s = spades_after(51, 3)
+    let s1 = provide { std.tasks.Tasks.Deterministic } { evaluate_spades_moves(s, 300, 9, 0, .Random) }
+    let s2 = provide { std.tasks.PoolTasks } { evaluate_spades_moves(s, 300, 9, 0, .Random) }
+    let s3 = provide { std.tasks.PoolTasks } { evaluate_spades_moves(s, 300, 9, DEFAULT_CHUNKS, .Random) }
+    assert s1 == s2 && s2 == s3
+}
+
+// With the same luck every time, going through the arrangements once or many times gives the same mean.
+test "random players late in a hand get new luck in every game" {
+    let hearts_moved: u64 = 0
+    let spades_moved: u64 = 0
+    for seed in 1..17u64 {
+        let h = late_hearts(seed)
+        let n = h.undetermined_space(h.current_seat()).count_u64()
+        let once = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(h, n, 1, 1, .Random) }
+        let many = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(h, n * 50, 1, 1, .Random) }
+        for i in 0..once.moves.len() {
+            if !near_to(once.moves[i].mean_score, many.moves[i].mean_score) { hearts_moved += 1 }
+        }
+        let s = spades_after(seed, 11)
+        let k = s.undetermined_space(s.current_seat()).count_u64()
+        let once_s = provide { std.tasks.PoolTasks } { evaluate_spades_moves(s, k, 1, 1, .Random) }
+        let many_s = provide { std.tasks.PoolTasks } { evaluate_spades_moves(s, k * 50, 1, 1, .Random) }
+        for i in 0..once_s.moves.len() {
+            if !near_to(once_s.moves[i].mean_score, many_s.moves[i].mean_score) { spades_moved += 1 }
+        }
+    }
+    assert hearts_moved > 0 && spades_moved > 0
+}
+
+// Two chunks of one world each: if both drew the same world, no card's score could vary.
+test "sampled rollouts: each chunk draws its own worlds" {
+    let hearts_varied: u64 = 0
+    let spades_varied: u64 = 0
+    for seed in 1..9u64 {
+        let h = provide { std.tasks.PoolTasks } { evaluate_hearts_moves(early_hearts(seed), 2, 5, 2, .Heuristic) }
+        for mv in h.moves { if mv.variance > 0.0 { hearts_varied += 1 } }
+        let s = provide { std.tasks.PoolTasks } { evaluate_spades_moves(spades_after(seed, 3), 2, 5, 2, .Heuristic) }
+        for mv in s.moves { if mv.variance > 0.0 { spades_varied += 1 } }
+    }
+    assert hearts_varied > 0 && spades_varied > 0
+}
+
+// One chunk, replayed here hand by hand from the same stream.
+test "batch Hearts: scores, wins and moons match a replay" {
+    let rules = cards.hearts.HeartsRules.standard()
+    let cfg = SimConfig { trials: 400, master_seed: 3, chunks: 1, policy: .Random, deal_mode: .FastShuffle }
+    let got = provide { std.tasks.PoolTasks } { simulate_hearts_hands(cfg, rules, .Hold) }
+    let rng = cards.rng.Xoshiro256.from_stream(3, 0)
+    let wins: [u64; 4] = [0; 4]
+    let sums: [i64; 4] = [0; 4]
+    let moons: u64 = 0
+    for _ in 0..400u64 {
+        let st = cards.hearts.HeartsState.from_deal(cards.deal.Deal4.random_fast(mut rng), .Hold, rules)
+        let sc = cards.hearts.play_hand_random(mut st, mut rng)
+        for i in 0..4u64 {
+            sums[i] += sc[i].to_i64()
+            if sc[i] <= sc[0] && sc[i] <= sc[1] && sc[i] <= sc[2] && sc[i] <= sc[3] { wins[i] += 1 }
+            if st.points_taken[i] == 26 { moons += 1 }
+        }
+    }
+    assert moons > 0 && got.moon_shoots == moons
+    assert got.seat_wins == wins
+    for i in 0..4u64 { assert near_to(got.seat_scores[i].mean, sums[i].to_f64() / 400.0) }
+}
+
+test "batch Spades: wins go to the higher team, and each chunk plays its own deals" {
+    let rules = cards.spades.SpadesRules.standard()
+    let cfg = SimConfig { trials: 1, master_seed: 3, chunks: 1, policy: .Heuristic }
+    let decided: u64 = 0
+    for seed in 1..21u64 {
+        let one = provide { std.tasks.PoolTasks } { simulate_spades_hands(SimConfig { master_seed: seed, ..cfg }, rules) }
+        let ns = one.team_scores[0].mean
+        let ew = one.team_scores[1].mean
+        if ns != ew {
+            decided += 1
+            assert one.team_wins[0] == (if ns > ew { 1 } else { 0 })
+            assert one.team_wins[1] == (if ns > ew { 0 } else { 1 })
+        }
+    }
+    assert decided > 0
+    let eight = provide { std.tasks.PoolTasks } { simulate_spades_hands(SimConfig { trials: 8, chunks: 8, ..cfg }, rules) }
+    assert eight.team_scores[0].variance() + eight.team_scores[1].variance() > 0.0
+}
+
+// One chunk, replayed here match by match from the same stream.
+test "Hearts matches: hands, scores, wins and moons match a replay" {
+    let rules = cards.hearts.HeartsRules.standard()
+    let cfg = SimConfig { trials: 30, master_seed: 3, chunks: 1, policy: .Heuristic, deal_mode: .FastShuffle }
+    let got = provide { std.tasks.PoolTasks } { simulate_hearts_matches(cfg, rules) }
+    let rng = cards.rng.Xoshiro256.from_stream(3, 0)
+    let wins: [u64; 4] = [0; 4]
+    let sums: [i64; 4] = [0; 4]
+    let moons: u64 = 0
+    let hands: u64 = 0
+    for _ in 0..30u64 {
+        let total: [i16; 4] = [0; 4]
+        let n: u16 = 0
+        while total[0] < 100 && total[1] < 100 && total[2] < 100 && total[3] < 100 {
+            let st = cards.hearts.HeartsState.from_deal(
+                cards.deal.Deal4.random_fast(mut rng),
+                cards.hearts.PassDirection.for_hand(n),
+                rules,
+            )
+            let sc = cards.hearts.play_hand_heuristic(mut st)
+            for i in 0..4u64 {
+                total[i] += sc[i]
+                if st.points_taken[i] == 26 { moons += 1 }
+            }
+            n += 1
+            hands += 1
+        }
+        for i in 0..4u64 {
+            sums[i] += total[i].to_i64()
+            if total[i] <= total[0] && total[i] <= total[1] && total[i] <= total[2] && total[i] <= total[3] {
+                wins[i] += 1
+            }
+        }
+    }
+    assert moons > 0 && got.moon_shoots == moons
+    assert got.games_played == 30 && got.hands_played == hands
+    assert got.seat_wins == wins
+    for i in 0..4u64 { assert near_to(got.seat_scores[i].mean, sums[i].to_f64() / 30.0) }
+}
+
+test "Spades matches: played to the end, and the higher team wins" {
+    let rules = cards.spades.SpadesRules.standard()
+    let by_team: [u64; 2] = [0; 2]
+    for seed in 1..21u64 {
+        let cfg = SimConfig { trials: 1, master_seed: seed, chunks: 1, policy: .Heuristic }
+        let s = provide { std.tasks.PoolTasks } { simulate_spades_matches(cfg, rules) }
+        let ns = s.team_scores[0].mean
+        let ew = s.team_scores[1].mean
+        assert ns >= 500.0 || ew >= 500.0 || ns <= -200.0 || ew <= -200.0
+        assert s.team_wins[0] == (if ns > ew { 1 } else { 0 })
+        assert s.team_wins[1] == (if ew > ns { 1 } else { 0 })
+        by_team[0] += s.team_wins[0]
+        by_team[1] += s.team_wins[1]
+    }
+    assert by_team[0] > 0 && by_team[1] > 0
+}

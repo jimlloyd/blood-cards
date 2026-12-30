@@ -1,0 +1,118 @@
+namespace cards.sim
+
+test "online stats merge matches single-pass Welford mean and variance" {
+    let all = OnlineStats.new()
+    let left = OnlineStats.new()
+    let right = OnlineStats.new()
+    let vals: [f64; 6] = [2.0, 4.0, 4.0, 4.0, 5.0, 9.0]
+    for i in 0..6u64 {
+        all.add(vals[i])
+        if i < 3 {
+            left.add(vals[i])
+        } else {
+            right.add(vals[i])
+        }
+    }
+    let merged = OnlineStats.merge(left, right)
+    assert merged.count == all.count
+    let diff_mean: f64 = merged.mean - all.mean
+    assert diff_mean > -1e-9 && diff_mean < 1e-9
+    let diff_var: f64 = merged.variance() - all.variance()
+    assert diff_var > -1e-9 && diff_var < 1e-9
+}
+
+test "parallel hearts simulation is bit-identical across Deterministic and PoolTasks" {
+    let cfg = SimConfig {
+        trials: 80,
+        master_seed: 2026,
+        chunks: 4,
+        policy: .Heuristic,
+        deal_mode: .IndexedU128,
+    }
+    let rules = cards.hearts.HeartsRules.standard()
+
+    let det = provide { std.tasks.Tasks.Deterministic } {
+        simulate_hearts_hands(cfg, rules, .Hold)
+    }
+    let pool = provide { std.tasks.PoolTasks } {
+        simulate_hearts_hands(cfg, rules, .Hold)
+    }
+    assert det.games_played == 80
+    assert det.hands_played == 80
+    assert det == pool
+}
+
+test "parallel spades simulation is bit-identical across Deterministic and PoolTasks" {
+    let cfg = SimConfig {
+        trials: 60,
+        master_seed: 777,
+        chunks: 4,
+        policy: .Heuristic,
+        deal_mode: .FastShuffle,
+    }
+    let rules = cards.spades.SpadesRules.standard()
+
+    let det = provide { std.tasks.Tasks.Deterministic } {
+        simulate_spades_hands(cfg, rules)
+    }
+    let pool = provide { std.tasks.PoolTasks } {
+        simulate_spades_hands(cfg, rules)
+    }
+    assert det.games_played == 60
+    assert det == pool
+}
+
+test "mid-game hearts rollout switches automatically to exhaustive mode late in hand" {
+    let rng = cards.rng.Xoshiro256.from_seed(1234)
+    let (deal, _) = cards.deal.Deal4.random_with_id(mut rng)
+    let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+
+    // Play 10 full tricks (40 cards), leaving 3 cards per seat (<= 1680 worlds)
+    while st.trick_no < 10 {
+        let card = cards.hearts.heuristic_play(st)
+        st.apply_play_legal(card)
+    }
+    let legal = st.legal_moves()
+    let report = provide { std.tasks.PoolTasks } {
+        evaluate_hearts_moves(st, 5000, 99, 4, .Heuristic)
+    }
+    assert report.exhaustive
+    assert report.worlds_evaluated == report.space_size.low_u64()
+    assert report.moves.len() == legal.len().to_u64()
+    assert legal.contains(report.best_card)
+}
+
+test "mid-game hearts and spades sampled rollouts run concurrently via PoolTasks" {
+    let rng = cards.rng.Xoshiro256.from_seed(5678)
+    let (deal, _) = cards.deal.Deal4.random_with_id(mut rng)
+
+    // Mid-game Hearts at Trick 3 (huge undetermined space -> sampled mode)
+    let h_st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+    while h_st.trick_no < 3 {
+        h_st.apply_play_legal(cards.hearts.heuristic_play(h_st))
+    }
+    let h_legal = h_st.legal_moves()
+    let h_rep = provide { std.tasks.PoolTasks } {
+        evaluate_hearts_moves(h_st, 64, 42, 4, .Heuristic)
+    }
+    assert !h_rep.exhaustive
+    assert h_rep.worlds_evaluated == 64
+    assert h_legal.contains(h_rep.best_card)
+
+    // Mid-game Spades at Trick 3
+    let s_st = cards.spades.SpadesState.from_deal(deal, .North, cards.spades.SpadesRules.standard())
+    while s_st.phase == .Bidding {
+        let seat = s_st.current_seat()
+        s_st.apply_bid_legal(cards.spades.heuristic_bid(s_st.hands[seat.index()]))
+    }
+    while s_st.trick_no < 3 {
+        s_st.apply_play_legal(cards.spades.heuristic_play(s_st))
+    }
+    let s_legal = s_st.legal_moves()
+    let s_rep = provide { std.tasks.PoolTasks } {
+        evaluate_spades_moves(s_st, 64, 42, 4, .Heuristic)
+    }
+    assert !s_rep.exhaustive
+    assert s_rep.worlds_evaluated == 64
+    assert s_legal.contains(s_rep.best_card)
+}

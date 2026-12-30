@@ -1,0 +1,240 @@
+namespace cards.cli
+
+priv struct CliError {
+    msg: str
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+priv enum GameKind {
+    Hearts
+    Spades
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+priv enum SimMode {
+    Hand
+    Match
+}
+
+@derive(Copy)
+priv struct CliOpts {
+    game: GameKind = .Hearts
+    mode: SimMode = .Hand
+    trials: u64 = 10_000
+    seed: u64 = 42
+    chunks: u64 = 0
+    policy: cards.sim.PolicyKind = .Heuristic
+    deal_mode: cards.sim.DealMode = .IndexedU128
+    deal_id: Option<uint.U128> = .None
+    show_help: bool = false
+}
+
+priv fn usage_text() -> str {
+    """
+    cards - high-performance 52-card Monte Carlo simulation runner
+
+    Usage:
+      blood run -- [OPTIONS]
+
+    Options:
+      --game hearts|spades         Game to simulate (default: hearts)
+      --mode hand|match            Single hands or full matches (default: hand)
+      --trials N                   Number of hands/matches to simulate (default: 10000)
+      --seed S                     64-bit master RNG seed (default: 42)
+      --chunks C                   Parallel chunk count, 0 = 64 (default: 0)
+      --policy random|heuristic    Player policy (default: heuristic)
+      --deal-mode indexed|fast     U128 indexed unrank or Fisher-Yates (default: indexed)
+      --deal-id <U128>             Unrank and inspect a single 128-bit deal ID
+      -h, --help                   Show this help message
+    """
+}
+
+priv fn parse_args(args: Vec<str>) -> CliOpts fails { CliError } {
+    let opts = CliOpts {}
+    let n: u64 = args.len()
+    let i: u64 = 0
+    while i < n {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+            return opts
+        }
+        if i + 1 >= n {
+            fail CliError { msg: "missing value for option $a" }
+        }
+        let val = args[i + 1]
+        if a == "--game" {
+            if val == "hearts" {
+                opts.game = .Hearts
+            } else if val == "spades" {
+                opts.game = .Spades
+            } else {
+                fail CliError { msg: "invalid --game '$val' (expected hearts or spades)" }
+            }
+        } else if a == "--mode" {
+            if val == "hand" {
+                opts.mode = .Hand
+            } else if val == "match" {
+                opts.mode = .Match
+            } else {
+                fail CliError { msg: "invalid --mode '$val' (expected hand or match)" }
+            }
+        } else if a == "--trials" {
+            opts.trials = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => fail CliError { msg: "invalid --trials '$val'" }
+                std.Overflow { .. } => fail CliError { msg: "--trials overflow '$val'" }
+            }
+        } else if a == "--seed" {
+            opts.seed = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => fail CliError { msg: "invalid --seed '$val'" }
+                std.Overflow { .. } => fail CliError { msg: "--seed overflow '$val'" }
+            }
+        } else if a == "--chunks" {
+            opts.chunks = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => fail CliError { msg: "invalid --chunks '$val'" }
+                std.Overflow { .. } => fail CliError { msg: "--chunks overflow '$val'" }
+            }
+        } else if a == "--policy" {
+            if val == "random" {
+                opts.policy = .Random
+            } else if val == "heuristic" {
+                opts.policy = .Heuristic
+            } else {
+                fail CliError { msg: "invalid --policy '$val' (expected random or heuristic)" }
+            }
+        } else if a == "--deal-mode" {
+            if val == "indexed" {
+                opts.deal_mode = .IndexedU128
+            } else if val == "fast" {
+                opts.deal_mode = .FastShuffle
+            } else {
+                fail CliError { msg: "invalid --deal-mode '$val' (expected indexed or fast)" }
+            }
+        } else if a == "--deal-id" {
+            let parsed = uint.U128.parse_dec(val) catch {
+                std.Malformed { .. } => fail CliError { msg: "invalid --deal-id '$val'" }
+                std.Overflow { .. } => fail CliError { msg: "--deal-id overflow '$val'" }
+            }
+            opts.deal_id = .Some(parsed)
+        } else {
+            fail CliError { msg: "unknown option '$a'" }
+        }
+        i += 2
+    }
+    opts
+}
+
+priv fn format_hand(set: cards.core.CardSet) -> str {
+    let out = std.bytes.Bytes.new()
+    let scan = set
+    let first: bool = true
+    while scan.pop_lowest() is .Some(c) {
+        if !first {
+            out.push_byte(' ')
+        }
+        out.push_str(c.to_str())
+        first = false
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let opts = parse_args(args) catch {
+        CliError { msg } => {
+            std.sys.Stdio.eprintln("cards: $msg")
+            return 2
+        }
+    }
+
+    if opts.show_help {
+        std.sys.Stdio.write_out(usage_text())?
+        return 0
+    }
+
+    if opts.deal_id is .Some(id) {
+        let deal = cards.deal.Deal4.unrank(id) catch {
+            cards.deal.DealOutOfRange { .. } => {
+                std.sys.Stdio.eprintln("cards: deal-id is out of range (must be < D = 53644737765488792839237440000)")
+                return 2
+            }
+        }
+        let n_str = format_hand(deal.hand(.North))
+        let e_str = format_hand(deal.hand(.East))
+        let s_str = format_hand(deal.hand(.South))
+        let w_str = format_hand(deal.hand(.West))
+        let msg = "North: $n_str\nEast:  $e_str\nSouth: $s_str\nWest:  $w_str\n"
+        std.sys.Stdio.write_out(msg)?
+        return 0
+    }
+
+    let cfg = cards.sim.SimConfig {
+        trials: opts.trials,
+        master_seed: opts.seed,
+        chunks: opts.chunks,
+        policy: opts.policy,
+        deal_mode: opts.deal_mode,
+    }
+    let width = std.tasks.Tasks.width()
+    let t0 = std.perf.now_ns()
+
+    let mode_label = if opts.mode == .Match { "match" } else { "hand" }
+
+    if opts.game == .Hearts {
+        let rules = cards.hearts.HeartsRules.standard()
+        let stats = if opts.mode == .Match {
+            cards.sim.simulate_hearts_matches(cfg, rules)
+        } else {
+            cards.sim.simulate_hearts_hands(cfg, rules, .Hold)
+        }
+        let elapsed_ns = std.perf.now_ns() - t0
+        let elapsed_ms: f64 = elapsed_ns.to_f64() / 1_000_000.0
+        let rate: f64 = if elapsed_ns > 0 {
+            (stats.hands_played.to_f64() * 1_000_000_000.0) / elapsed_ns.to_f64()
+        } else {
+            0.0
+        }
+        let out = "Hearts (${mode_label}) | workers=${width} | games=${stats.games_played} | hands=${stats.hands_played} | moons=${stats.moon_shoots}\n"
+        std.sys.Stdio.write_out(out)?
+        let wins = "Wins: N=${stats.seat_wins[0]} E=${stats.seat_wins[1]} S=${stats.seat_wins[2]} W=${stats.seat_wins[3]}\n"
+        std.sys.Stdio.write_out(wins)?
+        let timing = "Elapsed: ${elapsed_ms} ms | Throughput: ${rate} hands/sec\n"
+        std.sys.Stdio.write_out(timing)?
+        return 0
+    }
+
+    let rules = cards.spades.SpadesRules.standard()
+    let stats = if opts.mode == .Match {
+        cards.sim.simulate_spades_matches(cfg, rules)
+    } else {
+        cards.sim.simulate_spades_hands(cfg, rules)
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let elapsed_ms: f64 = elapsed_ns.to_f64() / 1_000_000.0
+    let rate: f64 = if elapsed_ns > 0 {
+        (stats.hands_played.to_f64() * 1_000_000_000.0) / elapsed_ns.to_f64()
+    } else {
+        0.0
+    }
+    let out = "Spades (${mode_label}) | workers=${width} | games=${stats.games_played} | hands=${stats.hands_played} | nils=${stats.nils_made}/${stats.nils_made + stats.nils_failed} | sets=${stats.contracts_set} | bags=${stats.total_bags}\n"
+    std.sys.Stdio.write_out(out)?
+    let wins = "Team Wins: NS=${stats.team_wins[0]} EW=${stats.team_wins[1]}\n"
+    std.sys.Stdio.write_out(wins)?
+    let timing = "Elapsed: ${elapsed_ms} ms | Throughput: ${rate} hands/sec\n"
+    std.sys.Stdio.write_out(timing)?
+    0
+}
+
+/// CLI entrypoint for the cards Monte Carlo simulation runner.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_cli() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cards: I/O error writing output")
+                1
+            }
+        }
+    }
+}

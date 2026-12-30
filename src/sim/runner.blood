@@ -1,0 +1,631 @@
+namespace cards.sim
+
+/// Built-in policy selector for batch simulations and mid-game rollouts.
+@repr(u8)
+@derive(Copy, Eq, Show)
+pub enum PolicyKind {
+    Random
+    Heuristic
+}
+
+/// Dealing method for batch simulations.
+@repr(u8)
+@derive(Copy, Eq, Show)
+pub enum DealMode {
+    /// Unbiased U128 sampling + mixed-radix unrank (covers all D deals with exact IDs).
+    IndexedU128
+    /// Direct stack-allocated Fisher-Yates using the same 256-bit PRNG.
+    FastShuffle
+}
+
+/// Chunk count when none is given. Fixed, so results don't depend on the machine's thread count.
+pub const DEFAULT_CHUNKS: u64 = 64
+
+/// Configuration for parallel batch Monte Carlo simulations.
+@derive(Copy, Eq, Show)
+pub struct SimConfig {
+    pub trials: u64 = 10_000
+    pub master_seed: u64 = 42
+    /// Number of deterministic parallel chunks (0 = `DEFAULT_CHUNKS`).
+    pub chunks: u64 = 0
+    pub policy: PolicyKind = .Heuristic
+    pub deal_mode: DealMode = .IndexedU128
+}
+
+priv fn effective_chunks(requested: u64, trials: u64) -> u64 {
+    if trials == 0 {
+        return 0
+    }
+    let target: u64 = if requested > 0 { requested } else { DEFAULT_CHUNKS }
+    if target > trials { trials } else { target }
+}
+
+priv fn next_deal(mode: DealMode, mut rng: cards.rng.Xoshiro256) -> cards.deal.Deal4 {
+    match mode {
+        .IndexedU128 => {
+            let (d, _) = cards.deal.Deal4.random_with_id(mut rng)
+            d
+        }
+        .FastShuffle => cards.deal.Deal4.random_fast(mut rng)
+    }
+}
+
+@derive(Copy)
+priv struct HeartsChunk {
+    chunk_idx: u64
+    trials: u64
+    master_seed: u64
+    policy: PolicyKind
+    deal_mode: DealMode
+    pass_dir: cards.hearts.PassDirection
+    rules: cards.hearts.HeartsRules
+    is_match: bool
+}
+
+priv fn run_hearts_chunk(c: HeartsChunk) -> HeartsSimStats {
+    let rng = cards.rng.Xoshiro256.from_stream(c.master_seed, c.chunk_idx)
+    let stats = HeartsSimStats.new()
+
+    for _ in 0..c.trials {
+        if c.is_match {
+            let first = next_deal(c.deal_mode, mut rng)
+            let m = cards.hearts.HeartsMatchState.new(first, c.rules)
+            while !m.match_over {
+                let _ = match c.policy {
+                    .Random => cards.hearts.play_hand_random(mut m.hand, mut rng)
+                    .Heuristic => cards.hearts.play_hand_heuristic(mut m.hand)
+                }
+                for i in 0..4u64 {
+                    if m.hand.points_taken[i] == 26 {
+                        stats.moon_shoots += 1
+                    }
+                }
+                m.finish_hand()
+                stats.hands_played += 1
+                if !m.match_over {
+                    let next_d = next_deal(c.deal_mode, mut rng)
+                    m.start_next_hand(next_d)
+                }
+            }
+            stats.games_played += 1
+            let wmask = m.winner_mask()
+            for i in 0..4u64 {
+                stats.seat_scores[i].add(m.scores[i].to_f64())
+                if (wmask & (1u8 << i.to_u8())) != 0 {
+                    stats.seat_wins[i] += 1
+                }
+            }
+        } else {
+            let deal = next_deal(c.deal_mode, mut rng)
+            let st = cards.hearts.HeartsState.from_deal(deal, c.pass_dir, c.rules)
+            let scores = match c.policy {
+                .Random => cards.hearts.play_hand_random(mut st, mut rng)
+                .Heuristic => cards.hearts.play_hand_heuristic(mut st)
+            }
+            stats.games_played += 1
+            stats.hands_played += 1
+            let best: i16 = scores[0]
+            for i in 0..4u64 {
+                if st.points_taken[i] == 26 {
+                    stats.moon_shoots += 1
+                }
+                if scores[i] < best {
+                    best = scores[i]
+                }
+                stats.seat_scores[i].add(scores[i].to_f64())
+            }
+            for i in 0..4u64 {
+                if scores[i] == best {
+                    stats.seat_wins[i] += 1
+                }
+            }
+        }
+    }
+    stats
+}
+
+priv fn build_hearts_chunks(
+    config: SimConfig,
+    rules: cards.hearts.HeartsRules,
+    pass_dir: cards.hearts.PassDirection,
+    is_match: bool,
+) -> Vec<HeartsChunk> {
+    let n_chunks = effective_chunks(config.chunks, config.trials)
+    let out: Vec<HeartsChunk> = Vec.with_capacity(n_chunks)
+    if n_chunks == 0 {
+        return out
+    }
+    let base: u64 = config.trials / n_chunks
+    let rem: u64 = config.trials % n_chunks
+    for i in 0..n_chunks {
+        let count: u64 = if i < rem { base + 1 } else { base }
+        out.push(HeartsChunk {
+            chunk_idx: i,
+            trials: count,
+            master_seed: config.master_seed,
+            policy: config.policy,
+            deal_mode: config.deal_mode,
+            pass_dir,
+            rules,
+            is_match,
+        })
+    }
+    out
+}
+
+/// Runs `config.trials` independent single-hand Hearts simulations in parallel.
+///
+/// Results are bit-identical for a given `(config.master_seed, config.chunks, config.trials)`
+/// regardless of OS thread scheduling or `BLOOD_THREADS`.
+pub fn simulate_hearts_hands(
+    config: SimConfig,
+    rules: cards.hearts.HeartsRules,
+    pass_dir: cards.hearts.PassDirection,
+) -> HeartsSimStats needs { std.tasks.Tasks } {
+    let chunks = build_hearts_chunks(config, rules, pass_dir, false)
+    let partials = std.tasks.par_map(chunks, { c => run_hearts_chunk(c) })
+    let total = HeartsSimStats.new()
+    for p in partials {
+        total = HeartsSimStats.merge(total, p)
+    }
+    total
+}
+
+/// Runs `config.trials` full multi-hand Hearts matches (to `rules.target_score`) in parallel.
+pub fn simulate_hearts_matches(
+    config: SimConfig,
+    rules: cards.hearts.HeartsRules,
+) -> HeartsSimStats needs { std.tasks.Tasks } {
+    let chunks = build_hearts_chunks(config, rules, .Left, true)
+    let partials = std.tasks.par_map(chunks, { c => run_hearts_chunk(c) })
+    let total = HeartsSimStats.new()
+    for p in partials {
+        total = HeartsSimStats.merge(total, p)
+    }
+    total
+}
+
+@derive(Copy)
+priv struct SpadesChunk {
+    chunk_idx: u64
+    trials: u64
+    master_seed: u64
+    policy: PolicyKind
+    deal_mode: DealMode
+    rules: cards.spades.SpadesRules
+    is_match: bool
+}
+
+priv fn run_spades_chunk(c: SpadesChunk) -> SpadesSimStats {
+    let rng = cards.rng.Xoshiro256.from_stream(c.master_seed, c.chunk_idx)
+    let stats = SpadesSimStats.new()
+
+    for _ in 0..c.trials {
+        if c.is_match {
+            let first = next_deal(c.deal_mode, mut rng)
+            let m = cards.spades.SpadesMatchState.new(first, c.rules)
+            while !m.match_over {
+                let res = match c.policy {
+                    .Random => cards.spades.play_hand_random(mut m.hand, mut rng)
+                    .Heuristic => cards.spades.play_hand_heuristic(mut m.hand)
+                }
+                for t in 0..2u64 {
+                    stats.nils_made += res[t].nil_made.to_u64()
+                    stats.nils_failed += res[t].nil_failed.to_u64()
+                    if res[t].contract_set { stats.contracts_set += 1 }
+                    stats.total_bags += res[t].bags_gained.to_u64()
+                }
+                m.finish_hand()
+                stats.hands_played += 1
+                if !m.match_over {
+                    let next_d = next_deal(c.deal_mode, mut rng)
+                    m.start_next_hand(next_d)
+                }
+            }
+            stats.games_played += 1
+            stats.team_scores[0].add(m.team_scores[0].to_f64())
+            stats.team_scores[1].add(m.team_scores[1].to_f64())
+            if m.winner_team() is .Some(w) {
+                stats.team_wins[w.to_u64()] += 1
+            }
+        } else {
+            let deal = next_deal(c.deal_mode, mut rng)
+            let st = cards.spades.SpadesState.from_deal(deal, .North, c.rules)
+            let res = match c.policy {
+                .Random => cards.spades.play_hand_random(mut st, mut rng)
+                .Heuristic => cards.spades.play_hand_heuristic(mut st)
+            }
+            stats.games_played += 1
+            stats.hands_played += 1
+            for t in 0..2u64 {
+                stats.team_scores[t].add(res[t].score_delta.to_f64())
+                stats.nils_made += res[t].nil_made.to_u64()
+                stats.nils_failed += res[t].nil_failed.to_u64()
+                if res[t].contract_set { stats.contracts_set += 1 }
+                stats.total_bags += res[t].bags_gained.to_u64()
+            }
+            if res[0].score_delta > res[1].score_delta {
+                stats.team_wins[0] += 1
+            } else if res[1].score_delta > res[0].score_delta {
+                stats.team_wins[1] += 1
+            }
+        }
+    }
+    stats
+}
+
+priv fn build_spades_chunks(
+    config: SimConfig,
+    rules: cards.spades.SpadesRules,
+    is_match: bool,
+) -> Vec<SpadesChunk> {
+    let n_chunks = effective_chunks(config.chunks, config.trials)
+    let out: Vec<SpadesChunk> = Vec.with_capacity(n_chunks)
+    if n_chunks == 0 {
+        return out
+    }
+    let base: u64 = config.trials / n_chunks
+    let rem: u64 = config.trials % n_chunks
+    for i in 0..n_chunks {
+        let count: u64 = if i < rem { base + 1 } else { base }
+        out.push(SpadesChunk {
+            chunk_idx: i,
+            trials: count,
+            master_seed: config.master_seed,
+            policy: config.policy,
+            deal_mode: config.deal_mode,
+            rules,
+            is_match,
+        })
+    }
+    out
+}
+
+/// Runs `config.trials` independent single-hand Spades simulations in parallel.
+pub fn simulate_spades_hands(
+    config: SimConfig,
+    rules: cards.spades.SpadesRules,
+) -> SpadesSimStats needs { std.tasks.Tasks } {
+    let chunks = build_spades_chunks(config, rules, false)
+    let partials = std.tasks.par_map(chunks, { c => run_spades_chunk(c) })
+    let total = SpadesSimStats.new()
+    for p in partials {
+        total = SpadesSimStats.merge(total, p)
+    }
+    total
+}
+
+/// Runs `config.trials` full multi-hand Spades matches in parallel.
+pub fn simulate_spades_matches(
+    config: SimConfig,
+    rules: cards.spades.SpadesRules,
+) -> SpadesSimStats needs { std.tasks.Tasks } {
+    let chunks = build_spades_chunks(config, rules, true)
+    let partials = std.tasks.par_map(chunks, { c => run_spades_chunk(c) })
+    let total = SpadesSimStats.new()
+    for p in partials {
+        total = SpadesSimStats.merge(total, p)
+    }
+    total
+}
+
+/// Worlds to play, never more than `budget`. When every arrangement fits, each is played equally
+/// often: once when play is fixed by the cards, and as often as the budget allows when it is random.
+priv fn rollout_worlds(d_sub: u64, budget: u64, policy: PolicyKind) -> u64 {
+    if d_sub > budget {
+        return budget
+    }
+    match policy {
+        .Heuristic => d_sub
+        .Random => budget / d_sub * d_sub
+    }
+}
+
+/// Evaluation summary for a single candidate legal move in a mid-game rollout.
+@derive(Copy, Eq, Show)
+pub struct MoveEval {
+    pub card: cards.core.Card
+    pub mean_score: f64
+    pub variance: f64
+    pub worlds: u64
+}
+
+/// Result of a mid-game determinized or exhaustive rollout evaluation.
+@derive(Eq, Show)
+pub struct RolloutReport {
+    pub space_size: uint.U128
+    pub worlds_evaluated: u64
+    pub exhaustive: bool
+    pub best_card: cards.core.Card
+    pub moves: Vec<MoveEval>
+}
+
+priv struct HeartsRolloutChunk {
+    chunk_idx: u64
+    start_id: u64
+    count: u64
+    exhaustive: bool
+    master_seed: u64
+    policy: PolicyKind
+    seat: cards.core.Seat
+    state: cards.hearts.HeartsState
+    space: cards.deal.UndeterminedSpace
+    legal_cards: [u8; 13]
+    num_legal: u8
+}
+
+priv struct MoveStatsAcc {
+    stats: [OnlineStats; 13]
+}
+
+priv fn run_hearts_rollout_chunk(c: HeartsRolloutChunk) -> MoveStatsAcc {
+    let rng = cards.rng.Xoshiro256.from_stream(c.master_seed, c.chunk_idx)
+    let acc: [OnlineStats; 13] = [OnlineStats {}; 13]
+    let seat_idx = c.seat.index()
+
+    for w in 0..c.count {
+        let opp_hands: [cards.core.CardSet; 3] = if c.exhaustive {
+            c.space.unrank_u64_unchecked((c.start_id + w) % c.space.count_u64())
+        } else {
+            let (h, _) = c.space.sample(mut rng)
+            h
+        }
+        let world_base = c.state.with_opponent_hands(c.seat, opp_hands)
+        let world_seed: u64 = rng.next_u64()
+
+        // Common Random Numbers: evaluate every legal move on the exact same world
+        for m_idx in 0..c.num_legal.to_u64() {
+            let card = cards.core.Card.from_index_unchecked(c.legal_cards[m_idx])
+            let sim_state = world_base.clone()
+            sim_state.apply_play_legal(card)
+            let scores = match c.policy {
+                .Random => {
+                    let move_rng = cards.rng.Xoshiro256.from_seed(world_seed)
+                    cards.hearts.play_hand_random(mut sim_state, mut move_rng)
+                }
+                .Heuristic => cards.hearts.play_hand_heuristic(mut sim_state)
+            }
+            acc[m_idx].add(scores[seat_idx].to_f64())
+        }
+    }
+    MoveStatsAcc { stats: acc }
+}
+
+/// Evaluates all legal moves for the active seat in a mid-game Hearts state.
+///
+/// Builds the exact `UndeterminedSpace` (`0..D_sub-1`). When `D_sub <= rollout_budget`, plays
+/// every one of the `D_sub` worlds equally often: once with the Heuristic policy, which makes the
+/// result exact, and as often as the budget allows with the Random policy, whose result stays an
+/// estimate. Otherwise runs `rollout_budget` zero-rejection uniform samples. Uses Common Random
+/// Numbers, in parallel via `std.tasks.par_map`. Best move minimizes expected Hearts score.
+pub fn evaluate_hearts_moves(
+    state: cards.hearts.HeartsState,
+    rollout_budget: u64,
+    master_seed: u64,
+    chunks_req: u64,
+    policy: PolicyKind,
+) -> RolloutReport needs { std.tasks.Tasks } {
+    let seat = state.current_seat()
+    let space = state.undetermined_space(seat)
+    let legal = state.legal_moves()
+
+    let legal_cards: [u8; 13] = [0; 13]
+    let num_legal: u8 = 0
+    let scan = legal
+    while scan.pop_lowest() is .Some(c) {
+        legal_cards[num_legal.to_u64()] = c.index()
+        num_legal += 1
+    }
+
+    let d_sub: u64 = space.count_u64()
+    if d_sub == 0 || num_legal == 0 || rollout_budget == 0 {
+        return RolloutReport {
+            space_size: space.count(),
+            worlds_evaluated: 0,
+            exhaustive: false,
+            best_card: cards.core.TWO_OF_CLUBS,
+            moves: [],
+        }
+    }
+
+    let exhaustive: bool = d_sub <= rollout_budget
+    let worlds: u64 = rollout_worlds(d_sub, rollout_budget, policy)
+    let n_chunks = effective_chunks(chunks_req, worlds)
+
+    let jobs: Vec<HeartsRolloutChunk> = Vec.with_capacity(n_chunks)
+    let base: u64 = worlds / n_chunks
+    let rem: u64 = worlds % n_chunks
+    let cursor: u64 = 0
+    for i in 0..n_chunks {
+        let cnt: u64 = if i < rem { base + 1 } else { base }
+        jobs.push(HeartsRolloutChunk {
+            chunk_idx: i,
+            start_id: cursor,
+            count: cnt,
+            exhaustive,
+            master_seed,
+            policy,
+            seat,
+            state: state.clone(),
+            space: space.clone(),
+            legal_cards,
+            num_legal,
+        })
+        cursor += cnt
+    }
+
+    let partials = std.tasks.par_map(jobs, { j => run_hearts_rollout_chunk(j) })
+    let merged: [OnlineStats; 13] = [OnlineStats {}; 13]
+    for p in partials {
+        for m_idx in 0..num_legal.to_u64() {
+            merged[m_idx] = OnlineStats.merge(merged[m_idx], p.stats[m_idx])
+        }
+    }
+
+    let moves: Vec<MoveEval> = Vec.with_capacity(num_legal.to_u64())
+    let best_card = cards.core.Card.from_index_unchecked(legal_cards[0])
+    let best_score: f64 = merged[0].mean
+    for m_idx in 0..num_legal.to_u64() {
+        let card = cards.core.Card.from_index_unchecked(legal_cards[m_idx])
+        let s = merged[m_idx]
+        if s.mean < best_score {
+            best_score = s.mean
+            best_card = card
+        }
+        moves.push(MoveEval {
+            card,
+            mean_score: s.mean,
+            variance: s.variance(),
+            worlds: s.count,
+        })
+    }
+
+    RolloutReport {
+        space_size: space.count(),
+        worlds_evaluated: worlds,
+        exhaustive,
+        best_card,
+        moves,
+    }
+}
+
+priv struct SpadesRolloutChunk {
+    chunk_idx: u64
+    start_id: u64
+    count: u64
+    exhaustive: bool
+    master_seed: u64
+    policy: PolicyKind
+    seat: cards.core.Seat
+    state: cards.spades.SpadesState
+    space: cards.deal.UndeterminedSpace
+    legal_cards: [u8; 13]
+    num_legal: u8
+}
+
+priv fn run_spades_rollout_chunk(c: SpadesRolloutChunk) -> MoveStatsAcc {
+    let rng = cards.rng.Xoshiro256.from_stream(c.master_seed, c.chunk_idx)
+    let acc: [OnlineStats; 13] = [OnlineStats {}; 13]
+    let team_idx: u64 = c.seat.team().to_u64()
+
+    for w in 0..c.count {
+        let opp_hands: [cards.core.CardSet; 3] = if c.exhaustive {
+            c.space.unrank_u64_unchecked((c.start_id + w) % c.space.count_u64())
+        } else {
+            let (h, _) = c.space.sample(mut rng)
+            h
+        }
+        let world_base = c.state.with_opponent_hands(c.seat, opp_hands)
+        let world_seed: u64 = rng.next_u64()
+
+        for m_idx in 0..c.num_legal.to_u64() {
+            let card = cards.core.Card.from_index_unchecked(c.legal_cards[m_idx])
+            let sim_state = world_base.clone()
+            sim_state.apply_play_legal(card)
+            let res = match c.policy {
+                .Random => {
+                    let move_rng = cards.rng.Xoshiro256.from_seed(world_seed)
+                    cards.spades.play_hand_random(mut sim_state, mut move_rng)
+                }
+                .Heuristic => cards.spades.play_hand_heuristic(mut sim_state)
+            }
+            acc[m_idx].add(res[team_idx].score_delta.to_f64())
+        }
+    }
+    MoveStatsAcc { stats: acc }
+}
+
+/// Evaluates all legal moves for the active seat in a mid-game Spades state.
+///
+/// Plays every world when `D_sub <= rollout_budget`, as `evaluate_hearts_moves` does.
+/// Best move maximizes expected team score delta.
+pub fn evaluate_spades_moves(
+    state: cards.spades.SpadesState,
+    rollout_budget: u64,
+    master_seed: u64,
+    chunks_req: u64,
+    policy: PolicyKind,
+) -> RolloutReport needs { std.tasks.Tasks } {
+    let seat = state.current_seat()
+    let space = state.undetermined_space(seat)
+    let legal = state.legal_moves()
+
+    let legal_cards: [u8; 13] = [0; 13]
+    let num_legal: u8 = 0
+    let scan = legal
+    while scan.pop_lowest() is .Some(c) {
+        legal_cards[num_legal.to_u64()] = c.index()
+        num_legal += 1
+    }
+
+    let d_sub: u64 = space.count_u64()
+    if d_sub == 0 || num_legal == 0 || rollout_budget == 0 {
+        return RolloutReport {
+            space_size: space.count(),
+            worlds_evaluated: 0,
+            exhaustive: false,
+            best_card: cards.core.TWO_OF_CLUBS,
+            moves: [],
+        }
+    }
+
+    let exhaustive: bool = d_sub <= rollout_budget
+    let worlds: u64 = rollout_worlds(d_sub, rollout_budget, policy)
+    let n_chunks = effective_chunks(chunks_req, worlds)
+
+    let jobs: Vec<SpadesRolloutChunk> = Vec.with_capacity(n_chunks)
+    let base: u64 = worlds / n_chunks
+    let rem: u64 = worlds % n_chunks
+    let cursor: u64 = 0
+    for i in 0..n_chunks {
+        let cnt: u64 = if i < rem { base + 1 } else { base }
+        jobs.push(SpadesRolloutChunk {
+            chunk_idx: i,
+            start_id: cursor,
+            count: cnt,
+            exhaustive,
+            master_seed,
+            policy,
+            seat,
+            state: state.clone(),
+            space: space.clone(),
+            legal_cards,
+            num_legal,
+        })
+        cursor += cnt
+    }
+
+    let partials = std.tasks.par_map(jobs, { j => run_spades_rollout_chunk(j) })
+    let merged: [OnlineStats; 13] = [OnlineStats {}; 13]
+    for p in partials {
+        for m_idx in 0..num_legal.to_u64() {
+            merged[m_idx] = OnlineStats.merge(merged[m_idx], p.stats[m_idx])
+        }
+    }
+
+    let moves: Vec<MoveEval> = Vec.with_capacity(num_legal.to_u64())
+    let best_card = cards.core.Card.from_index_unchecked(legal_cards[0])
+    let best_score: f64 = merged[0].mean
+    for m_idx in 0..num_legal.to_u64() {
+        let card = cards.core.Card.from_index_unchecked(legal_cards[m_idx])
+        let s = merged[m_idx]
+        if s.mean > best_score {
+            best_score = s.mean
+            best_card = card
+        }
+        moves.push(MoveEval {
+            card,
+            mean_score: s.mean,
+            variance: s.variance(),
+            worlds: s.count,
+        })
+    }
+
+    RolloutReport {
+        space_size: space.count(),
+        worlds_evaluated: worlds,
+        exhaustive,
+        best_card,
+        moves,
+    }
+}
