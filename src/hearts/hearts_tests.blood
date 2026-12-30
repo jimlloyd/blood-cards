@@ -1,6 +1,6 @@
 namespace cards.hearts
 
-test "hearts trick 1 mandatory 2C lead, no-blood rule, and QS breaks hearts" {
+test "hearts trick 1 mandatory 2C lead, and no-blood rule" {
     // Deal 0: North = all Clubs, East = all Diamonds, South = all Hearts, West = all Spades
     let deal = cards.deal.Deal4.unrank(uint.U128.zero())?
     let state = HeartsState.single_hand(deal, HeartsRules.standard())
@@ -55,6 +55,36 @@ test "hearts queen of spades breaks hearts when configured" {
     st_no.apply_play(cards.core.TWO_OF_CLUBS)?
     st_no.apply_play(cards.core.QUEEN_OF_SPADES)?
     assert !st_no.hearts_broken
+}
+
+test "hearts queen of spades does not open hearts by default" {
+    // North leads 2C, East discards the queen, South a diamond. West wins with
+    // 3C and leads next, holding 4C and hearts.
+    let two_hearts = cards.core.CardSet.empty()
+    two_hearts.insert(cards.core.Card.parse("2H")?)
+    two_hearts.insert(cards.core.Card.parse("3H")?)
+    let two_clubs = cards.core.CardSet.empty()
+    two_clubs.insert(cards.core.Card.parse("3C")?)
+    two_clubs.insert(cards.core.Card.parse("4C")?)
+    let deal = cards.deal.Deal4 { hands: [
+        cards.core.CardSet.of_suit(.Clubs).difference(two_clubs).union(two_hearts),
+        cards.core.CardSet.of_suit(.Spades),
+        cards.core.CardSet.of_suit(.Diamonds),
+        cards.core.CardSet.of_suit(.Hearts).difference(two_hearts).union(two_clubs),
+    ] }
+    for queen_breaks in [false, true] {
+        let rules = HeartsRules { no_points_on_trick_one: false }
+        if queen_breaks {
+            rules.queen_breaks_hearts = true
+        }
+        let st = HeartsState.single_hand(deal, rules)
+        for card in ["2C", "QS", "2D", "3C"] {
+            st.apply_play(cards.core.Card.parse(card)?)?
+        }
+        assert st.current_seat() == .West
+        let club = cards.core.CardSet.singleton(cards.core.Card.parse("4C")?)
+        assert st.legal_moves() == (if queen_breaks { st.hands[3] } else { club })
+    }
 }
 
 test "hearts shoot the moon scoring and optional jack of diamonds" {

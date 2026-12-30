@@ -51,8 +51,8 @@ pub enum MoonScoring {
 /// Configurable rule set for 4-player Hearts.
 @derive(Copy, Eq, Show)
 pub struct HeartsRules {
-    /// Confirmed default: discarding/playing Queen of Spades breaks Hearts.
-    pub queen_breaks_hearts: bool = true
+    /// Whether playing the Queen of Spades breaks Hearts. By default only a Heart does.
+    pub queen_breaks_hearts: bool = false
     /// Standard rule: no Hearts or Q-spades on Trick 1 unless holding only penalty cards.
     pub no_points_on_trick_one: bool = true
     /// Scoring mode for Shooting the Moon.
