@@ -1,0 +1,105 @@
+namespace cards.hearts
+
+/// Error returned when an illegal card play is attempted.
+@derive(Copy, Eq, Show)
+pub struct IllegalMove {}
+
+/// Error returned when an illegal passing action is attempted.
+@derive(Copy, Eq, Show)
+pub struct IllegalPass {}
+
+/// Passing direction for a Hearts hand.
+@repr(u8)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PassDirection {
+    Left
+    Right
+    Across
+    Hold
+}
+
+/// Standard 4-hand Hearts passing rotation: Left, Right, Across, Hold (mod 4).
+pub fn PassDirection.for_hand(hand_no: u16) -> PassDirection {
+    match hand_no % 4 {
+        0 => .Left
+        1 => .Right
+        2 => .Across
+        _ => .Hold
+    }
+}
+
+/// Returns the seat receiving cards passed by `from` under direction `dir`.
+pub fn PassDirection.recipient(dir: PassDirection, from: cards.core.Seat) -> cards.core.Seat {
+    match dir {
+        .Left => from.next()
+        .Right => from.prev()
+        .Across => from.partner()
+        .Hold => from
+    }
+}
+
+/// Scoring mode when a player shoots the moon (takes all 26 penalty points).
+@repr(u8)
+@derive(Copy, Eq, Show)
+pub enum MoonScoring {
+    /// Standard default: shooter gets 0, each opponent gets +26.
+    AddToOpponents
+    /// Alternative: shooter gets -26, opponents get 0.
+    SubtractFromShooter
+}
+
+/// Configurable rule set for 4-player Hearts.
+@derive(Copy, Eq, Show)
+pub struct HeartsRules {
+    /// Confirmed default: discarding/playing Queen of Spades breaks Hearts.
+    pub queen_breaks_hearts: bool = true
+    /// Standard rule: no Hearts or Q-spades on Trick 1 unless holding only penalty cards.
+    pub no_points_on_trick_one: bool = true
+    /// Scoring mode for Shooting the Moon.
+    pub moon_scoring: MoonScoring = .AddToOpponents
+    /// Optional Jack of Diamonds (-10 points) variant.
+    pub jack_of_diamonds: bool = false
+    /// Cumulative score threshold ending a multi-hand match (lowest score wins).
+    pub target_score: i16 = 100
+}
+
+/// Returns the standard 4-player Hearts ruleset.
+pub fn HeartsRules.standard() -> HeartsRules {
+    HeartsRules {}
+}
+
+/// Current phase of a single Hearts hand.
+@repr(u8)
+@derive(Copy, Eq, Show)
+pub enum HeartsPhase {
+    Passing
+    Playing
+    HandOver
+}
+
+/// Returns the 14-card set of penalty cards (all 13 Hearts + Queen of Spades).
+pub fn penalty_cards_set() -> cards.core.CardSet {
+    cards.core.CardSet.of_suit(.Hearts).with_card(cards.core.QUEEN_OF_SPADES)
+}
+
+/// Returns the penalty points of a single card (1 for Hearts, 13 for QS, 0 otherwise).
+pub fn card_points(c: cards.core.Card) -> u8 {
+    if c.suit() == .Hearts {
+        return 1
+    }
+    if c == cards.core.QUEEN_OF_SPADES {
+        return 13
+    }
+    0
+}
+
+/// Returns the total penalty points contained in a trick.
+pub fn trick_penalty_points(t: cards.trick.Trick) -> u8 {
+    let pts: u8 = 0
+    for i in 0..t.count {
+        if t.card_at(i) is .Some(c) {
+            pts += card_points(c)
+        }
+    }
+    pts
+}

@@ -1,0 +1,52 @@
+namespace cards.trick
+
+test "trick no-trump winner ignores off-suit high cards" {
+    let t = Trick.new(.East)
+    assert t.is_empty()
+    assert t.current_seat() == .East
+
+    let s0 = t.play_no_trump(cards.core.Card.parse("7D")?)
+    assert s0 == .East
+    assert t.lead_suit == .Diamonds
+    assert t.winning_seat == .East
+
+    let _ = t.play_no_trump(cards.core.Card.parse("AS")?)
+    assert t.winning_seat == .East
+
+    let _ = t.play_no_trump(cards.core.Card.parse("KD")?)
+    assert t.winning_seat == .West
+
+    let _ = t.play_no_trump(cards.core.Card.parse("2D")?)
+    assert t.is_complete()
+    assert t.winning_seat == .West
+    assert t.played_set().len() == 4
+}
+
+test "trick with trump lets lowest trump beat highest led suit" {
+    let t = Trick.new(.North)
+    let _ = t.play_with_trump(cards.core.Card.parse("AH")?, .Spades)
+    assert t.winning_seat == .North
+    let _ = t.play_with_trump(cards.core.Card.parse("2S")?, .Spades)
+    assert t.winning_seat == .East
+    let _ = t.play_with_trump(cards.core.Card.parse("KH")?, .Spades)
+    assert t.winning_seat == .East
+    let _ = t.play_with_trump(cards.core.Card.parse("5S")?, .Spades)
+    assert t.winning_seat == .West
+}
+
+test "void mask helpers and follow_suit_legal" {
+    let m: u8 = 0
+    m = mark_void(m, .Clubs)
+    assert is_marked_void(m, .Clubs)
+    assert !is_marked_void(m, .Hearts)
+    let allowed = allowed_cards_from_voids(m)
+    assert allowed.is_void(.Clubs)
+    assert allowed.len() == 39
+
+    let only_h = mark_only_suit(.Hearts)
+    assert allowed_cards_from_voids(only_h) == cards.core.CardSet.of_suit(.Hearts)
+
+    let hand = cards.core.CardSet.of_suit(.Hearts).with_card(cards.core.TWO_OF_CLUBS)
+    assert follow_suit_legal(hand, .Clubs) == cards.core.CardSet.singleton(cards.core.TWO_OF_CLUBS)
+    assert follow_suit_legal(hand, .Diamonds) == hand
+}
