@@ -1,0 +1,57 @@
+namespace cards.hearts
+
+test "a penalty card on trick one, queen or heart: no player can place another spade there" {
+    let low = cards.core.Card.parse("2S")?
+    let three = cards.core.Card.parse("3S")?
+    let club = cards.core.Card.parse("3C")?
+    let two = cards.core.Card.parse("2H")?
+    let heart = cards.core.Card.parse("4H")?
+    let north = cards.core.CardSet.of_suit(.Clubs).without_card(club).with_card(low)
+    let east = cards.core.CardSet.of_suit(.Diamonds)
+    let south = penalty_cards_set().without_card(two)
+    let west = cards.core.CardSet.of_suit(.Spades).without_card(cards.core.QUEEN_OF_SPADES).without_card(low)
+        .with_card(club).with_card(two)
+    assert north.union(east).union(south).union(west) == cards.core.CardSet.full_deck()
+    for thrown in [cards.core.QUEEN_OF_SPADES, cards.core.Card.parse("3H")?] {
+        let state = HeartsState.single_hand(cards.deal.Deal4 { hands: [north, east, south, west] }, HeartsRules.standard())
+        state.apply_play(cards.core.TWO_OF_CLUBS)?
+        state.apply_play(cards.core.Card.parse("2D")?)?
+        state.apply_play(thrown)?
+        let n = state.hands[0]
+        let e = state.hands[1]
+        let s = state.hands[2]
+        let w = state.hands[3]
+        // South sits next to East, across from North, and before West.
+        let from_east = state.undetermined_space(.East)
+        assert (try from_east.rank([s, w, n])).is_ok()
+        assert (try from_east.rank([s.without_card(heart).with_card(three), w.without_card(three).with_card(heart), n])).is_err()
+        let from_north = state.undetermined_space(.North)
+        assert (try from_north.rank([e, s, w])).is_ok()
+        assert (try from_north.rank([e, s.without_card(heart).with_card(three), w.without_card(three).with_card(heart)])).is_err()
+        let from_west = state.undetermined_space(.West)
+        assert (try from_west.rank([n, e, s])).is_ok()
+        assert (try from_west.rank([n.without_card(low).with_card(heart), e, s.without_card(heart).with_card(low)])).is_err()
+    }
+}
+
+test "the jack of diamonds counts for the seat that wins its trick" {
+    let rng = cards.rng.Xoshiro256.from_seed(62)
+    let moved: u64 = 0
+    for _ in 0..50u64 {
+        let state = HeartsState.single_hand(cards.deal.Deal4.random_fast(mut rng), HeartsRules { jack_of_diamonds: true })
+        while state.phase == .Playing {
+            let trick = state.trick
+            let before = state.trick_no
+            let card = random_play(state, mut rng)
+            state.apply_play(card)?
+            if state.trick_no != before {
+                let _ = trick.play_no_trump(card)
+                if trick.played_set().contains(cards.core.JACK_OF_DIAMONDS) {
+                    assert state.jack_diamond_winner == trick.winning_seat.to_u8()
+                    if trick.winning_seat != trick.leader { moved += 1 }
+                }
+            }
+        }
+    }
+    assert moved > 5
+}

@@ -1,0 +1,11 @@
+namespace cards.deal
+
+test "every binomial entry is the sum of the two above it" {
+    for n in 1..53u64 {
+        assert binom(n, 0) == 1 && binom(n, n) == 1
+        assert binom(n, n + 1) == 0
+        for k in 1..n {
+            assert binom(n, k) == binom(n - 1, k - 1) + binom(n - 1, k)
+        }
+    }
+}

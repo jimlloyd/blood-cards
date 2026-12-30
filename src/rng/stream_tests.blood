@@ -1,0 +1,28 @@
+namespace cards.rng
+
+test "streams differ by seed and by number, and a 128-bit draw uses two outputs" {
+    let seen: Vec<u64> = Vec.with_capacity(256)
+    for seed in 0..16u64 {
+        for id in 0..16u64 {
+            let r = Xoshiro256.from_stream(seed, id)
+            let st = r.state()
+            assert st[0] != st[1] && st[1] != st[2] && st[2] != st[3]
+            let v = r.next_u64()
+            for old in seen { assert old != v }
+            seen.push(v)
+        }
+    }
+    let a = Xoshiro256.from_seed(5)
+    let b = a
+    let lo = a.next_u64()
+    let hi = a.next_u64()
+    assert b.next_u128() == uint.U128.from_halves(hi, lo)
+}
+
+test "below_u128 gives even and odd values" {
+    let deals = uint.U128.from_halves(0x0000_0000_ad55_e315, 0x634d_da65_8bf4_9200)
+    let r = Xoshiro256.from_seed(6)
+    let odd: u64 = 0
+    for _ in 0..400u64 { odd += r.below_u128(deals).low_u64() & 1 }
+    assert odd > 140 && odd < 260
+}
