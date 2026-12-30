@@ -386,7 +386,7 @@ pub fn SpadesMatchState.finish_hand(mut m: SpadesMatchState) {
     let target: i32 = m.rules.target_score.to_i32()
     let floor: i32 = m.rules.min_score.to_i32()
     let reached_top = m.team_scores[0] >= target || m.team_scores[1] >= target
-    let hit_floor = m.team_scores[0] <= floor || m.team_scores[1] <= floor
+    let hit_floor = m.team_scores[0] < floor || m.team_scores[1] < floor
     if (reached_top || hit_floor) && m.team_scores[0] != m.team_scores[1] {
         m.match_over = true
     }
