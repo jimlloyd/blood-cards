@@ -1,0 +1,104 @@
+namespace cards.core
+
+/// Error returned when pushing onto a full 52-card CardList.
+@derive(Copy, Eq, Show)
+pub struct ListFull {}
+
+/// A stack-allocated ordered list of up to 52 cards (zero heap allocation).
+///
+/// Suitable for ordered draw decks, discard piles, trick logs, and Fisher-Yates shuffles.
+@derive(Copy, Eq)
+pub struct CardList {
+    priv items: [u8; 52] = [0; 52]
+    priv count: u8 = 0
+}
+
+/// Returns an empty CardList.
+pub fn CardList.new() -> CardList {
+    CardList {}
+}
+
+/// Returns a CardList containing all 52 cards in ascending index order (2C..AS).
+pub fn CardList.full_deck() -> CardList {
+    let list: CardList = CardList.new()
+    for i in 0..52u64 {
+        list.items[i] = i.to_u8()
+    }
+    list.count = 52
+    list
+}
+
+/// Builds an ordered CardList from a CardSet in ascending card index order.
+pub fn CardList.from_card_set(set: CardSet) -> CardList {
+    let list: CardList = CardList.new()
+    let rem: CardSet = set
+    while rem.pop_lowest() is .Some(c) {
+        list.items[list.count.to_u64()] = c.index()
+        list.count += 1
+    }
+    list
+}
+
+/// Returns the number of cards currently in the list (0..52).
+pub fn CardList.len(l: CardList) -> u8 {
+    l.count
+}
+
+/// Returns true if the list is empty.
+pub fn CardList.is_empty(l: CardList) -> bool {
+    l.count == 0
+}
+
+/// Returns the card at position `i`, or `.None` if out of bounds.
+pub fn CardList.get(l: CardList, i: u8) -> Option<Card> {
+    if i >= l.count {
+        return .None
+    }
+    .Some(Card.from_index_unchecked(l.items[i.to_u64()]))
+}
+
+/// Returns the card at position `i` without returning an Option.
+pub fn CardList.get_unchecked(l: CardList, i: u8) -> Card requires i < l.count {
+    Card.from_index_unchecked(l.items[i.to_u64()])
+}
+
+/// Appends a card to the end of the list.
+pub fn CardList.push(mut l: CardList, c: Card) fails { ListFull } {
+    if l.count >= 52 {
+        fail ListFull {}
+    }
+    l.items[l.count.to_u64()] = c.index()
+    l.count += 1
+}
+
+/// Removes and returns the last card in the list, or `.None` if empty.
+pub fn CardList.pop(mut l: CardList) -> Option<Card> {
+    if l.count == 0 {
+        return .None
+    }
+    l.count -= 1
+    .Some(Card.from_index_unchecked(l.items[l.count.to_u64()]))
+}
+
+/// Clears the list to length 0.
+pub fn CardList.clear(mut l: CardList) {
+    l.count = 0
+}
+
+/// Swaps the cards at positions `i` and `j`.
+pub fn CardList.swap(mut l: CardList, i: u8, j: u8) requires i < l.count && j < l.count {
+    let iu: u64 = i.to_u64()
+    let ju: u64 = j.to_u64()
+    let tmp: u8 = l.items[iu]
+    l.items[iu] = l.items[ju]
+    l.items[ju] = tmp
+}
+
+/// Converts the list's cards into an unordered CardSet.
+pub fn CardList.to_card_set(l: CardList) -> CardSet {
+    let set: CardSet = CardSet.empty()
+    for i in 0..l.count.to_u64() {
+        set.insert(Card.from_index_unchecked(l.items[i]))
+    }
+    set
+}
