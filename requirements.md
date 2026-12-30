@@ -155,8 +155,13 @@ Given a mid-game state where it is a specific player $P$'s turn to play, the lib
 - **`deal_id` stored alongside, not inside hot state (Confirmed)**: `HeartsState` and `SpadesState` omit `deal_id: U128` to keep hot simulation states maximally compact (~64–96 bytes, 1–2 cache lines). Deal IDs live alongside states in `DealRecord` / `ReplayLog` / simulation wrappers.
 - **Rules vs. Policy separation**:
   - **Game engine** owns rules, legality, state transitions, constraint tracking, trick resolution, and scoring.
-  - **Player policies** receive a read-only `PlayerView` (imperfect information) or full `GameState` (perfect information / oracle) plus legal move mask (`CardSet`) and return a chosen action.
-- **Imperfect-information safety**: `PlayerView` exposes only information legally visible to the acting seat (own hand, current trick, played cards, public scores/bids, broken-suit flags, tracked voids, and in Hearts the cards that seat passed), preventing accidental hand leakage.
+  - **Player policies** receive a read-only `PlayerView` plus legal move mask (`CardSet`) and return a chosen action. They never receive the full `GameState`.
+- **A player chooses only from what it can see or infer**:
+  - This holds for every policy: the built-in ones, custom strategies, and trained nets.
+  - It holds inside rollouts too. The rollout engine deals the hidden cards, but each simulated player chooses from its own `PlayerView` of that sampled world, never from the other hands.
+  - What a simulated player remembers must fit the sampled world. In Hearts, the cards it passed must agree with the hands it is dealt there.
+  - An **oracle** that sees every hand is allowed only for analysis, such as an upper bound on play. It has its own type, so it can't be used as a player in a rollout or to make training data by mistake.
+- **Imperfect-information safety**: `PlayerView` exposes only information legally visible to the acting seat (own hand, current trick, played cards and who played each one, public scores/bids, broken-suit flags, tracked voids, and in Hearts the cards that seat passed), preventing accidental hand leakage.
 
 ### 4.2 Common Game Lifecycle & Replay
 Every trick-taking game module provides a consistent API:
@@ -275,14 +280,14 @@ Every trick-taking game module provides a consistent API:
      1. Build `space = state.undetermined_space(P)` (exact `D_sub` and bijection `0..D_sub-1`).
      2. If `D_sub <= rollout_budget`: evaluate **exhaustively** over every `id` in `0..D_sub-1`!
      3. Otherwise: sample `K` zero-rejection, uniformly distributed worlds from `0..D_sub-1` using `space.sample(rng)`.
-     4. Using **Common Random Numbers (CRN)**, evaluate every legal move in `legal_moves(state)` across the same sampled/enumerated worlds (parallelizable across worlds via `PoolTasks`) and return per-move expected score, win rate, and standard error.
+     4. Using **Common Random Numbers (CRN)**, evaluate every legal move in `legal_moves(state)` across the same sampled/enumerated worlds, with every simulated player choosing from its own `PlayerView` (parallelizable across worlds via `PoolTasks`) and return per-move expected score, win rate, and standard error.
 
 ### 8.3 Built-In Baseline Policies
 - **Uniform Random Policy**: picks uniformly from `legal_moves(state)` via `CardSet.nth_card(rng.below(legal.len()))` — zero allocations.
 - **Fast Heuristic Policies**:
   - **Hearts Heuristic**: fast rule-based passing & play policy (dump `Q♠`/high Hearts when void, duck tricks when safe, play low under lead, track moon defense/attempts).
   - **Spades Heuristic**: hand-strength bidding + basic trump/follow-suit play.
-- **Custom Policy Hook**: allows callers to plug in custom strategies and pit policies against each other across seats.
+- **Custom Policy Hook**: allows callers to plug in custom strategies, including trained nets, and pit policies against each other across seats. Each receives only a `PlayerView` and the legal move mask.
 
 ### 8.4 Small CLI Simulation Runner (`cards.cli`)
 - Built with Blood's `@derive(cli.Command)` (`cli` package in `std`):
@@ -329,6 +334,7 @@ Every trick-taking game module provides a consistent API:
     - Hearts Trick-1 penalty-only discard excludes Clubs, Diamonds, and non-`Q♠` Spades while still allowing `Q♠` and Hearts.
     - Forced broken-suit leads (Hearts & Spades) deduce voids in all 3 other suits.
     - True hidden opponent hands from any real simulated game ALWAYS satisfy `space.rank(actual_opponents)` without error (the real world is ALWAYS inside the subset!).
+- **Hidden-Information Tests**: for every policy, changing the hands a player cannot see, in any way that fits what it knows, never changes its choice. In a sampled world, each player's own `undetermined_space` contains the hands of that world.
 - **Hearts & Spades Rules & Edge Cases**:
   - Hearts: `2♣` mandatory lead, Trick 1 no-blood + all-penalty exception, `Q♠` breaking Hearts, forced Hearts lead, Shooting the Moon (both modes), `J♦` variant, 4-hand pass rotation, 26-point conservation, match termination.
   - Spades: bidding, Nil/Blind Nil success & failure, making vs. setting contracts, 10-bag `-100` rollover, trump vs. led-suit resolution, Spades-broken lead restriction, match termination.
