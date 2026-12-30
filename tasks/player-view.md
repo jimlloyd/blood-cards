@@ -42,20 +42,23 @@ pub fn HeartsState.with_opponent_hands(
 
 Spades has no passes, so its `with_opponent_hands` doesn't change.
 
-**5. No result changes.** For the same seed, every simulation and every rollout gives exactly the numbers it gives today. So the redraw in point 4 must not take numbers from the generator that samples worlds, or from the one the players use. Make it a generator of its own, seeded from that world's `world_seed`.
+**5. No result changes.** For the same seed, every simulation and every rollout gives exactly the numbers it gives today. So the redraw in point 4 must not take numbers from the generator that samples worlds, or from the one the players use. Make it a generator of its own: `Xoshiro256.from_stream(world_seed, 1)`. Don't use `from_seed(world_seed)`: the random players already do, so the passes and the play would come from the same numbers.
 
 **6. It stays fast.** No heap allocation while a hand is being played. We'll run the benchmarks before and after, and we're hoping for less than 15% slower.
+
+**7. The view holds nothing hidden.** Add no fields beyond the ones named here. Nothing in a view may depend on cards that its seat can't see.
 
 ## What to leave alone
 
 - Don't add custom players, neural nets, or a player that sees every hand. Those come next.
 - `evaluate_hearts_moves` and `evaluate_spades_moves` still take the whole state for now.
 - Don't change the rules, the scoring, or how the built-in players choose.
+- Don't change `blood-lint.json` or `package.blood`, and don't silence a lint finding in the code. Fix what it points at.
 - Don't rewrite existing tests. Change only the calls that no longer compile, such as `heuristic_play(st)`, which becomes `heuristic_play(st.observation(st.current_seat()), st.legal_moves())`.
 
 ## Tests to add
 
-Add these two files as they are. All the existing tests must still pass, and `blood check` and `blood lint` must be clean. We have more tests that aren't shown here, and they check the same six points.
+Add these two files as they are. All the existing tests must still pass, and `blood check` and `blood lint` must be clean. We have more tests that aren't shown here, and they check the same seven points.
 
 `src/hearts/view_tests.blood`:
 
@@ -187,7 +190,3 @@ test "view: who played each card and who took it, and a sampled world looks the 
     }
 }
 ```
-
-## What to send back
-
-One patch against the commit named with this task, in unified diff format, and nothing else in the patch. After it, in a few lines: what you weren't sure of, and anything in this task that looks wrong to you.
