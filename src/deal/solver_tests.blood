@@ -1,0 +1,166 @@
+namespace cards.deal
+
+priv fn cardset(bits: u64) -> cards.core.CardSet {
+    cards.core.CardSet.from_bits_masked(bits)
+}
+
+test "undetermined space equals brute force on 400 random small positions" {
+    let rng = cards.rng.Xoshiro256.from_seed(4242)
+    let nonzero: u64 = 0
+    let with_fixed: u64 = 0
+    for _ in 0..400u64 {
+        let n: u64 = 1 + rng.below_u64(8)
+        let nf: u64 = rng.below_u64(4)
+        let fixed: [cards.core.CardSet; 3] = [cards.core.CardSet.empty(); 3]
+        let allowed: [cards.core.CardSet; 3] = [cards.core.CardSet.empty(); 3]
+        let pool: cards.core.CardSet = cards.core.CardSet.empty()
+        let masks: [u64; 8] = [0; 8]
+        let sizes: [u64; 3] = [0; 3]
+        for i in 0..n {
+            let c = cards.core.Card.from_index_unchecked((i * 5).to_u8())
+            pool.insert(c)
+            let m: u64 = 1 + rng.below_u64(7)
+            masks[i] = m
+            for p in 0..3u64 {
+                if (m & (1u64 << p)) != 0 {
+                    allowed[p] = allowed[p].with_card(c)
+                }
+            }
+            let who: u64 = rng.below_u64(3)
+            sizes[who] += 1
+        }
+        let need: [u64; 3] = sizes
+        for j in 0..nf {
+            let who: u64 = rng.below_u64(3)
+            fixed[who] = fixed[who].with_card(cards.core.Card.from_index_unchecked((j * 5 + 1).to_u8()))
+            sizes[who] += 1
+        }
+        let pow: u64 = 1
+        for _ in 0..n { pow *= 3 }
+        let brute: u64 = 0
+        for code in 0..pow {
+            let got: [u64; 3] = [0; 3]
+            let ok: bool = true
+            let x: u64 = code
+            for i in 0..n {
+                let p: u64 = x % 3
+                x = x / 3
+                got[p] += 1
+                if (masks[i] & (1u64 << p)) == 0 { ok = false }
+            }
+            if ok && got[0] == need[0] && got[1] == need[1] && got[2] == need[2] { brute += 1 }
+        }
+        let hs: [u8; 3] = [sizes[0].to_u8(), sizes[1].to_u8(), sizes[2].to_u8()]
+        let space = UndeterminedSpace.build(pool, fixed, hs, allowed)
+        assert space.count_u64() == brute
+        if brute > 0 { nonzero += 1 }
+        if brute > 0 && nf > 0 { with_fixed += 1 }
+        for id in 0..brute {
+            let h = space.unrank(uint.U128.from_u64(id))?
+            for p in 0..3u64 {
+                assert h[p].len().to_u64() == sizes[p]
+                assert fixed[p].is_subset_of(h[p])
+                assert h[p].difference(fixed[p]).is_subset_of(allowed[p])
+            }
+            assert h[0].is_disjoint(h[1]) && h[0].is_disjoint(h[2]) && h[1].is_disjoint(h[2])
+            assert space.rank(h)? == uint.U128.from_u64(id)
+        }
+    }
+    assert nonzero > 100
+    assert with_fixed > 50
+}
+
+test "one arrangement left can still be sampled" {
+    let rng = cards.rng.Xoshiro256.from_seed(1)
+    let e = cards.core.CardSet.empty()
+    let c = cards.core.CardSet.singleton(cards.core.QUEEN_OF_SPADES)
+    let s = UndeterminedSpace.build(c, [e, e, e], [1, 0, 0], [c, c, c])
+    assert s.count_u64() == 1
+    let (h, id) = s.sample(mut rng)
+    assert h[0] == c && id.is_zero()
+    let one = DealShape.new([52])?
+    let (g, gid) = one.random_with_id(mut rng)
+    assert g.hands[0].len() == 52 && gid.is_zero()
+}
+
+test "exhaustive 3/3/3/3, all 369600 deals" {
+    let shape = DealShape.new([3, 3, 3, 3])?
+    assert shape.deal_count() == uint.U128.from_u64(369600)
+    for i in 0..369600u64 {
+        let id = uint.U128.from_u64(i)
+        assert shape.rank(shape.unrank(id)?)? == id
+    }
+}
+
+test "sample reaches every arrangement about equally often" {
+    let rng = cards.rng.Xoshiro256.from_seed(99)
+    let e = cards.core.CardSet.empty()
+    let pool = cards.core.CardSet.from_bits_masked(0x3f)
+    let space = UndeterminedSpace.build(pool, [e, e, e], [2, 2, 2], [pool, pool, pool])
+    assert space.count_u64() == 90
+    let seen: [u64; 90] = [0; 90]
+    for _ in 0..18000u64 {
+        let (hands, id) = space.sample(mut rng)
+        assert space.rank(hands)? == id
+        seen[id.low_u64()] += 1
+    }
+    // 200 expected each; about 5 standard deviations either way.
+    for i in 0..90u64 {
+        assert seen[i] > 130 && seen[i] < 270
+    }
+}
+
+test "random_fast deals every card to every seat about equally often" {
+    let rng = cards.rng.Xoshiro256.from_seed(100)
+    let seen: [u64; 208] = [0; 208]
+    for _ in 0..8000u64 {
+        let deal = Deal4.random_fast(mut rng)
+        for s in 0..4u64 {
+            for c in 0..52u8 {
+                if deal.hands[s].contains(cards.core.Card.from_index_unchecked(c)) {
+                    seen[s * 52 + c.to_u64()] += 1
+                }
+            }
+        }
+    }
+    // 2000 expected each, standard deviation 39; about 5 either way.
+    for i in 0..208u64 {
+        assert seen[i] > 1800 && seen[i] < 2200
+    }
+}
+
+test "build and rank refuse inputs that do not fit" {
+    let e = cards.core.CardSet.empty()
+    let pool = cards.core.CardSet.from_bits_masked(0x3f)
+    let x = cards.core.CardSet.from_bits_masked(0x40)
+    let all = [pool, pool, pool]
+    // the same known card in two hands
+    assert UndeterminedSpace.build(pool, [x, x, e], [3, 3, 2], all).is_empty()
+    // a known card that is also unknown
+    assert UndeterminedSpace.build(pool, [cards.core.CardSet.from_bits_masked(1), e, e], [3, 2, 2], all).is_empty()
+    // hand sizes that do not add up
+    assert UndeterminedSpace.build(pool, [e, e, e], [2, 2, 1], all).is_empty()
+    assert UndeterminedSpace.build(pool, [e, e, e], [3, 2, 2], all).is_empty()
+    // a card nobody may hold
+    let five = cards.core.CardSet.from_bits_masked(0x1f)
+    assert UndeterminedSpace.build(pool, [e, e, e], [2, 2, 2], [five, five, five]).is_empty()
+
+    // opponent 0 may not hold card 5, and is known to hold card 6
+    let space = UndeterminedSpace.build(pool, [x, e, e], [3, 2, 2], [five, pool, pool])
+    assert !space.is_empty()
+    let good = space.unrank(uint.U128.zero())?
+    assert space.rank(good)?.is_zero()
+    assert (try space.rank([cardset(0x61), cardset(0x06), cardset(0x18)])).is_err()
+    assert (try space.rank([cardset(0x07), cardset(0x18), cardset(0x60)])).is_err()
+    assert (try space.rank([cardset(0x43), cardset(0x06), cardset(0x30)])).is_err()
+    assert (try space.rank([cardset(0x43), cardset(0x04), cardset(0x38)])).is_err()
+
+    let deal = Deal4.unrank(uint.U128.zero())?
+    let bad = Deal4 { hands: [deal.hands[0], deal.hands[0], deal.hands[2], deal.hands[3]] }
+    assert (try Deal4.rank(bad)).is_err()
+}
+
+test "a shape may not hold 53 cards" {
+    let shape: Option<DealShape> = try DealShape.new([26, 27])
+    assert shape.is_none()
+}

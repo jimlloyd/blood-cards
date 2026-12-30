@@ -1,0 +1,79 @@
+namespace cards.spades
+
+priv fn over(bids: [SpadesBid; 4], tricks: [u8; 4], rules: SpadesRules) -> [TeamHandResult; 2] {
+    let deal = cards.deal.Deal4 { hands: [cards.core.CardSet.empty(); 4] }
+    let st = SpadesState.from_deal(deal, .North, rules)
+    st.bids = bids
+    st.tricks_won = tricks
+    st.phase = .HandOver
+    st.hand_result()
+}
+
+test "scoring: failed nils, bags, and sets, by hand" {
+    let std_rules = SpadesRules.standard()
+    let helps = SpadesRules { nil_tricks_count_as_bags: false }
+
+    // N fails Nil with 2 tricks; S bids 4 and takes 5: -100 + 40 + 1 over + 2 nil bags
+    // E and W bid 6 together and take 6: +60
+    let a = over([.Nil, .Normal(3), .Normal(4), .Normal(3)], [2, 3, 5, 3], std_rules)
+    assert a[0].score_delta == -57 && a[0].bags_gained == 3 && a[0].nil_failed == 1 && !a[0].contract_set
+    assert a[1].score_delta == 60 && a[1].bags_gained == 0
+
+    // Same hand, nil tricks help the partner: 7 against 4 is 3 over: the same total
+    let b = over([.Nil, .Normal(3), .Normal(4), .Normal(3)], [2, 3, 5, 3], helps)
+    assert b[0].score_delta == -57 && b[0].bags_gained == 3
+
+    // S bids 5 and takes 4; N fails Nil with 1. Bags setting: set, -100 - 50 + 1. Helping: made, -100 + 50
+    let c = over([.Nil, .Normal(4), .Normal(5), .Normal(4)], [1, 4, 4, 4], std_rules)
+    assert c[0].score_delta == -149 && c[0].contract_set && c[0].bags_gained == 1
+    let d = over([.Nil, .Normal(4), .Normal(5), .Normal(4)], [1, 4, 4, 4], helps)
+    assert d[0].score_delta == -50 && !d[0].contract_set && d[0].bags_gained == 0
+
+    // E fails Blind Nil with 1 trick, W makes 5: -200 + 50 + 1
+    let e = over([.Normal(3), .BlindNil, .Normal(3), .Normal(5)], [4, 1, 3, 5], std_rules)
+    assert e[1].score_delta == -149 && e[1].bags_gained == 1
+}
+
+test "spades: at every play, the real hands are among the possible ones, and leads follow the rule" {
+    let rng = cards.rng.Xoshiro256.from_seed(21)
+    let barred: u64 = 0
+    for _ in 0..200u64 {
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        let st = SpadesState.from_deal(deal, .North, SpadesRules.standard())
+        while st.phase == .Bidding {
+            st.apply_bid(random_bid(mut rng))?
+        }
+        while st.phase == .Playing {
+            let seat = st.current_seat()
+            let truth: [cards.core.CardSet; 3] = [
+                st.hands[seat.next().index()],
+                st.hands[seat.partner().index()],
+                st.hands[seat.prev().index()],
+            ]
+            let _ = st.undetermined_space(seat).rank(truth)?
+            let spades_played = !st.played.cards_of_suit(.Spades).is_empty()
+            let hand = st.hands[seat.index()]
+            let trumps = hand.cards_of_suit(.Spades)
+            if st.trick.is_empty() && !spades_played && !trumps.is_empty() && trumps != hand {
+                assert st.legal_moves().cards_of_suit(.Spades).is_empty()
+                barred += 1
+            }
+            let card = random_play(st, mut rng)
+            st.apply_play(card)?
+        }
+    }
+    assert barred > 100
+}
+
+test "match: the dealer moves on, and falling to the floor ends it" {
+    let rng = cards.rng.Xoshiro256.from_seed(22)
+    let m = SpadesMatchState.new(cards.deal.Deal4.random_fast(mut rng), SpadesRules.standard())
+    assert m.hand.dealer == .North
+    m.hand.bids = [.Normal(13), .Normal(1), .Normal(13), .Normal(1)]
+    m.hand.tricks_won = [0, 7, 0, 6]
+    m.finish_hand()
+    assert m.team_scores[0] == -260 && m.match_over
+    assert (m.winner_team() ?? 9) == 1
+    m.start_next_hand(cards.deal.Deal4.random_fast(mut rng))
+    assert m.hand.dealer == .East && m.hand.current_seat() == .South
+}
