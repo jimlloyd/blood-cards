@@ -73,7 +73,9 @@ pub fn HeartsState.from_deal(
     rules: HeartsRules,
 ) -> HeartsState {
     let empty = cards.core.CardSet.empty()
-    let leader = find_two_of_clubs_holder(deal.hands)
+    // Before a pass, who holds the two of clubs is hidden, and every view copies the trick.
+    // `apply_passes_legal` sets the real leader.
+    let leader: cards.core.Seat = if pass_dir == .Hold { find_two_of_clubs_holder(deal.hands) } else { .North }
     let phase: HeartsPhase = if pass_dir == .Hold { .Playing } else { .Passing }
     HeartsState {
         hands: deal.hands,

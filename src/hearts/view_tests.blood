@@ -90,3 +90,21 @@ test "a sampled world looks the same to the player choosing, and makes sense to 
     }
     assert plays == 4 * 10 * 52
 }
+
+test "before the pass, a view does not depend on hands its seat cannot see" {
+    let rng = cards.rng.Xoshiro256.from_seed(91)
+    let checked: u64 = 0
+    let differ: u64 = 0
+    for _ in 0..50u64 {
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        let other = deal
+        other.hands[1] = deal.hands[2]
+        other.hands[2] = deal.hands[1]
+        let a = HeartsState.from_deal(deal, .Left, HeartsRules.standard())
+        let b = HeartsState.from_deal(other, .Left, HeartsRules.standard())
+        checked += 1
+        if a.observation(.North) != b.observation(.North) { differ += 1 }
+    }
+    assert checked == 50
+    assert differ == 0
+}
