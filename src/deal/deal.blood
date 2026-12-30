@@ -1,0 +1,296 @@
+namespace cards.deal
+
+/// Error returned when a deal index is >= D (out of the valid 0..D-1 range).
+@derive(Copy, Eq, Show)
+pub struct DealOutOfRange {}
+
+/// Error returned when a Deal fails validity checks (overlaps, wrong sizes, or missing cards).
+@derive(Copy, Eq, Show)
+pub struct InvalidDeal {}
+
+/// Error returned when a DealShape specification is invalid (0 buckets, >8 buckets, or sum > 52).
+@derive(Copy, Eq, Show)
+pub struct InvalidShape {}
+
+/// Binomial factors for the canonical 4-player 13-card deal.
+pub const C52_13: u64 = 635_013_559_600
+pub const C39_13: u64 = 8_122_425_444
+pub const C26_13: u64 = 10_400_600
+
+/// Exact number of distinct 4-player 13-card deals:
+/// D = 52! / (13!)^4 = 53,644,737,765,488,792,839,237,440,000 (96 bits).
+pub fn deals_4x13() -> uint.U128 {
+    uint.U128.from_halves(0x0000_0000_ad55_e315, 0x634d_da65_8bf4_9200)
+}
+
+priv fn div_rem_pos(a: uint.U128, d: u64) -> (uint.U128, u64) requires d > 0 {
+    a.div_rem_u64(d) ?? (uint.U128.zero(), 0)
+}
+
+priv fn deck_mask(deck_size: u8) -> cards.core.CardSet requires deck_size <= 52 {
+    if deck_size == 0 {
+        return cards.core.CardSet.empty()
+    }
+    let bits: u64 = (1u64 << deck_size.to_u64()) - 1
+    cards.core.CardSet.from_bits_masked(bits)
+}
+
+/// A 4-player, 13-cards-per-seat deal (canonical for Hearts, Spades, Bridge, Whist).
+///
+/// Stored as four 52-bit `CardSet`s (32 bytes total, `@derive(Copy)`, zero heap allocation).
+/// The corresponding 128-bit deal ID is kept alongside when needed rather than inside hot game state.
+@derive(Copy, Eq, Hash, Show)
+pub struct Deal4 {
+    pub hands: [cards.core.CardSet; 4]
+}
+
+/// Returns the hand for the given seat.
+pub fn Deal4.hand(d: Deal4, seat: cards.core.Seat) -> cards.core.CardSet {
+    d.hands[seat.index()]
+}
+
+/// Returns true iff all 4 hands have 13 cards, are pairwise disjoint, and cover all 52 cards.
+pub fn Deal4.is_valid(d: Deal4) -> bool {
+    let seen: cards.core.CardSet = cards.core.CardSet.empty()
+    for i in 0..4u64 {
+        let h = d.hands[i]
+        if h.len() != 13 {
+            return false
+        }
+        if !seen.is_disjoint(h) {
+            return false
+        }
+        seen = seen.union(h)
+    }
+    seen == cards.core.CardSet.full_deck()
+}
+
+/// Unranks a 128-bit deal ID in `0..deals_4x13()` into its unique 4-player deal
+/// using fast mixed-radix combinadic decomposition (only two U128/u64 divisions).
+pub fn Deal4.unrank(id: uint.U128) -> Deal4 fails { DealOutOfRange } {
+    if !id.lt(deals_4x13()) {
+        fail DealOutOfRange {}
+    }
+    Deal4.unrank_unchecked(id)
+}
+
+/// Fast path for unranking an already-validated `id < deals_4x13()`.
+pub fn Deal4.unrank_unchecked(id: uint.U128) -> Deal4 requires id.lt(deals_4x13()) {
+    let (q1, c2) = div_rem_pos(id, C26_13)
+    let (q0, c1) = div_rem_pos(q1, C39_13)
+    let c0: u64 = q0.low_u64()
+
+    let pool0 = cards.core.CardSet.full_deck()
+    let h0 = unrank_subset_in_pool(pool0, 13, c0)
+    let pool1 = pool0.difference(h0)
+    let h1 = unrank_subset_in_pool(pool1, 13, c1)
+    let pool2 = pool1.difference(h1)
+    let h2 = unrank_subset_in_pool(pool2, 13, c2)
+    let h3 = pool2.difference(h2)
+    Deal4 { hands: [h0, h1, h2, h3] }
+}
+
+/// Ranks a valid 4-player deal back into its unique 128-bit deal ID in `0..deals_4x13()`.
+/// Exact inverse of `Deal4.unrank`.
+pub fn Deal4.rank(d: Deal4) -> uint.U128 fails { InvalidDeal } {
+    if !d.is_valid() {
+        fail InvalidDeal {}
+    }
+    let pool0 = cards.core.CardSet.full_deck()
+    let c0: u64 = rank_subset_in_pool(pool0, d.hands[0])
+    let pool1 = pool0.difference(d.hands[0])
+    let c1: u64 = rank_subset_in_pool(pool1, d.hands[1])
+    let pool2 = pool1.difference(d.hands[1])
+    let c2: u64 = rank_subset_in_pool(pool2, d.hands[2])
+
+    let t1 = uint.U128.from_u64(c0).wrapping_mul_u64(C39_13).wrapping_add(uint.U128.from_u64(c1))
+    t1.wrapping_mul_u64(C26_13).wrapping_add(uint.U128.from_u64(c2))
+}
+
+/// Generates an unbiased uniform random 4-player deal over all D deals, returning `(deal, deal_id)`.
+pub fn Deal4.random_with_id(mut rng: cards.rng.Xoshiro256) -> (Deal4, uint.U128) {
+    let id = rng.below_u128(deals_4x13())
+    (Deal4.unrank_unchecked(id), id)
+}
+
+/// Generates an unbiased uniform random 4-player deal via direct stack-allocated Fisher-Yates.
+///
+/// Faster than `random_with_id` when the 128-bit deal ID is not needed upfront;
+/// callers can still compute `Deal4.rank(deal)` on demand for any deal of interest.
+pub fn Deal4.random_fast(mut rng: cards.rng.Xoshiro256) -> Deal4 {
+    let deck = cards.core.CardList.full_deck()
+    loop (i: u8 = 51) {
+        let j: u8 = rng.below_u64(i.to_u64() + 1).to_u8()
+        deck.swap(i, j)
+        if i == 1 {
+            break
+        }
+        continue(i - 1)
+    }
+    let h0: cards.core.CardSet = cards.core.CardSet.empty()
+    let h1: cards.core.CardSet = cards.core.CardSet.empty()
+    let h2: cards.core.CardSet = cards.core.CardSet.empty()
+    let h3: cards.core.CardSet = cards.core.CardSet.empty()
+    for k in 0..13u8 {
+        h0.insert(deck.get_unchecked(k))
+        h1.insert(deck.get_unchecked(k + 13))
+        h2.insert(deck.get_unchecked(k + 26))
+        h3.insert(deck.get_unchecked(k + 39))
+    }
+    Deal4 { hands: [h0, h1, h2, h3] }
+}
+
+/// Maximum number of buckets (seats + optional kitty/stock) in a `DealShape`.
+pub const MAX_BUCKETS: u64 = 8
+
+/// A generalized multinomial deal partition `(k_0, k_1, ..., k_{m-1})` with `sum(k_i) <= 52`
+/// whose total deal count D fits in `uint.U128`.
+@derive(Eq, Show)
+pub struct DealShape {
+    priv counts: [u8; 8] = [0; 8]
+    priv radices: [u64; 8] = [1; 8]
+    priv num_buckets: u8 = 0
+    priv deck_size: u8 = 0
+    priv total_deals: uint.U128 = uint.U128.zero()
+}
+
+/// A generalized deal holding up to `MAX_BUCKETS` disjoint `CardSet` buckets.
+@derive(Eq, Show)
+pub struct GeneralDeal {
+    pub hands: [cards.core.CardSet; 8] = [cards.core.CardSet.empty(); 8]
+    pub num_buckets: u8 = 0
+}
+
+/// Constructs a `DealShape` for any deck size `1..=52` and `1..=8` buckets.
+///
+/// Fails with `InvalidShape` if bucket count or sum is out of range, or `std.Overflow`
+/// if the exact multinomial deal count exceeds `U128.MAX`.
+pub fn DealShape.new(bucket_counts: [u8]) -> DealShape fails { InvalidShape, std.Overflow } {
+    let m: u64 = bucket_counts.len()
+    if m == 0 || m > MAX_BUCKETS {
+        fail InvalidShape {}
+    }
+    let counts: [u8; 8] = [0; 8]
+    let sum: u64 = 0
+    for i in 0..m {
+        counts[i] = bucket_counts[i]
+        sum += bucket_counts[i].to_u64()
+    }
+    if sum == 0 || sum > 52 {
+        fail InvalidShape {}
+    }
+    let radices: [u64; 8] = [1; 8]
+    let rem: u64 = sum
+    let total: uint.U128 = uint.U128.one()
+    for i in 0..m {
+        let k: u64 = counts[i].to_u64()
+        let r: u64 = binom(rem, k)
+        radices[i] = r
+        total = total.checked_mul(uint.U128.from_u64(r))?
+        rem -= k
+    }
+    DealShape {
+        counts,
+        radices,
+        num_buckets: m.to_u8(),
+        deck_size: sum.to_u8(),
+        total_deals: total,
+    }
+}
+
+/// Constructs a `DealShape` requiring a full standard 52-card deck (`sum == 52`).
+pub fn DealShape.standard(bucket_counts: [u8]) -> DealShape fails { InvalidShape, std.Overflow } {
+    let shape = DealShape.new(bucket_counts)?
+    if shape.deck_size != 52 {
+        fail InvalidShape {}
+    }
+    shape
+}
+
+/// Returns the exact number of distinct deals D for this shape.
+pub fn DealShape.deal_count(shape: DealShape) -> uint.U128 {
+    shape.total_deals
+}
+
+/// Returns the number of buckets in this shape.
+pub fn DealShape.num_buckets(shape: DealShape) -> u8 {
+    shape.num_buckets
+}
+
+/// Returns the deck size (`sum` of bucket counts) for this shape.
+pub fn DealShape.deck_size(shape: DealShape) -> u8 {
+    shape.deck_size
+}
+
+/// Unranks `id` in `0..shape.deal_count()` into a `GeneralDeal` using mixed-radix combinadics.
+pub fn DealShape.unrank(shape: DealShape, id: uint.U128) -> GeneralDeal fails { DealOutOfRange } {
+    if !id.lt(shape.total_deals) {
+        fail DealOutOfRange {}
+    }
+    let m: u64 = shape.num_buckets.to_u64()
+    let coords: [u64; 8] = [0; 8]
+    if m > 1 {
+        let cur: uint.U128 = id
+        loop (idx: u64 = m - 2) {
+            let (q, rem) = div_rem_pos(cur, shape.radices[idx])
+            coords[idx] = rem
+            cur = q
+            if idx == 0 {
+                break
+            }
+            continue(idx - 1)
+        }
+    }
+    let hands: [cards.core.CardSet; 8] = [cards.core.CardSet.empty(); 8]
+    let pool: cards.core.CardSet = deck_mask(shape.deck_size)
+    if m > 1 {
+        for i in 0..(m - 1) {
+            let h = unrank_subset_in_pool(pool, shape.counts[i], coords[i])
+            hands[i] = h
+            pool = pool.difference(h)
+        }
+    }
+    hands[m - 1] = pool
+    GeneralDeal { hands, num_buckets: shape.num_buckets }
+}
+
+/// Ranks a `GeneralDeal` back into its exact `U128` index in `0..shape.deal_count()`.
+pub fn DealShape.rank(shape: DealShape, deal: GeneralDeal) -> uint.U128 fails { InvalidDeal } {
+    if deal.num_buckets != shape.num_buckets {
+        fail InvalidDeal {}
+    }
+    let m: u64 = shape.num_buckets.to_u64()
+    let expected_deck = deck_mask(shape.deck_size)
+    let seen: cards.core.CardSet = cards.core.CardSet.empty()
+    for i in 0..m {
+        let h = deal.hands[i]
+        if h.len() != shape.counts[i] {
+            fail InvalidDeal {}
+        }
+        if !seen.is_disjoint(h) {
+            fail InvalidDeal {}
+        }
+        seen = seen.union(h)
+    }
+    if seen != expected_deck {
+        fail InvalidDeal {}
+    }
+
+    let pool: cards.core.CardSet = expected_deck
+    let acc: uint.U128 = uint.U128.zero()
+    if m > 1 {
+        for i in 0..(m - 1) {
+            let c: u64 = rank_subset_in_pool(pool, deal.hands[i])
+            pool = pool.difference(deal.hands[i])
+            acc = acc.wrapping_mul_u64(shape.radices[i]).wrapping_add(uint.U128.from_u64(c))
+        }
+    }
+    acc
+}
+
+/// Generates an unbiased uniform random deal for `shape`, returning `(deal, deal_id)`.
+pub fn DealShape.random_with_id(shape: DealShape, mut rng: cards.rng.Xoshiro256) -> (GeneralDeal, uint.U128) {
+    let id = rng.below_u128(shape.total_deals)
+    let deal = shape.unrank(id) ?? GeneralDeal {}
+    (deal, id)
+}

@@ -1,0 +1,244 @@
+namespace cards.deal
+
+test "exact deal counts match mathematical constants and reject overflow" {
+    let d_4x13 = uint.U128.parse_dec("53644737765488792839237440000")?
+    assert deals_4x13() == d_4x13
+
+    let s_4x13 = DealShape.standard([13, 13, 13, 13])?
+    assert s_4x13.deal_count() == d_4x13
+
+    let s_3x17 = DealShape.standard([17, 17, 17, 1])?
+    assert s_3x17.deal_count() == uint.U128.parse_dec("1792432652235221330334000")?
+
+    let s_5x10 = DealShape.standard([10, 10, 10, 10, 10, 2])?
+    assert s_5x10.deal_count() == uint.U128.parse_dec("64091912654977017603465324370118400")?
+
+    let s_2x26 = DealShape.standard([26, 26])?
+    assert s_2x26.deal_count() == uint.U128.parse_dec("495918532948104")?
+
+    let s_gin = DealShape.standard([10, 10, 32])?
+    assert s_gin.deal_count() == uint.U128.parse_dec("23278263471208806060")?
+
+    // 6x8 + 4 kitty requires 130 bits -> must fail with std.Overflow
+    let got_overflow: bool = {
+        let _ = DealShape.standard([8, 8, 8, 8, 8, 8, 4])?
+        false
+    } catch {
+        std.Overflow { .. } => true
+        InvalidShape { .. } => false
+    }
+    assert got_overflow
+
+    // Wrong total != 52 for standard() -> must fail with InvalidShape
+    let got_invalid: bool = {
+        let _ = DealShape.standard([13, 13, 13, 12])?
+        false
+    } catch {
+        InvalidShape { .. } => true
+        std.Overflow { .. } => false
+    }
+    assert got_invalid
+}
+
+test "deal4 boundaries, round-trip, and agreement with DealShape" {
+    let d_max = deals_4x13()
+    let d_last = d_max.wrapping_sub(uint.U128.one())
+    let d_prev = d_last.wrapping_sub(uint.U128.one())
+    let shape = DealShape.standard([13, 13, 13, 13])?
+
+    let ids: [uint.U128; 5] = [
+        uint.U128.zero(),
+        uint.U128.one(),
+        uint.U128.from_halves(0x0000_0000_5555_5555, 0x1234_5678_9abc_def0),
+        d_prev,
+        d_last,
+    ]
+    for id in ids {
+        let deal = Deal4.unrank(id)?
+        assert deal.is_valid()
+        assert Deal4.rank(deal)? == id
+
+        let gen = shape.unrank(id)?
+        assert gen.hands[0] == deal.hands[0]
+        assert gen.hands[1] == deal.hands[1]
+        assert gen.hands[2] == deal.hands[2]
+        assert gen.hands[3] == deal.hands[3]
+        assert shape.rank(gen)? == id
+    }
+
+    // Rank 0 gives North 2C..AC (all 13 Clubs)
+    let first = Deal4.unrank(uint.U128.zero())?
+    assert first.hand(.North) == cards.core.CardSet.of_suit(.Clubs)
+    assert first.hand(.East) == cards.core.CardSet.of_suit(.Diamonds)
+    assert first.hand(.South) == cards.core.CardSet.of_suit(.Hearts)
+    assert first.hand(.West) == cards.core.CardSet.of_suit(.Spades)
+
+    // Out-of-range IDs must fail
+    assert (try Deal4.unrank(d_max)).is_err()
+    assert (try Deal4.unrank(uint.U128.from_halves(~0u64, ~0u64))).is_err()
+}
+
+test "exhaustive small-deck bijection over all 2520 deals of 2/2/2/2" {
+    let shape = DealShape.new([2, 2, 2, 2])?
+    assert shape.deal_count() == uint.U128.from_u64(2520)
+
+    let prev_packed: u64 = 0
+    for i in 0..2520u64 {
+        let id = uint.U128.from_u64(i)
+        let deal = shape.unrank(id)?
+        assert shape.rank(deal)? == id
+        assert deal.hands[0].len() == 2
+        assert deal.hands[1].len() == 2
+        assert deal.hands[2].len() == 2
+        assert deal.hands[3].len() == 2
+        let packed: u64 = deal.hands[0].bits()
+            | (deal.hands[1].bits() << 8)
+            | (deal.hands[2].bits() << 16)
+            | (deal.hands[3].bits() << 24)
+        if i > 0 {
+            assert packed != prev_packed
+        }
+        prev_packed = packed
+    }
+    assert (try shape.unrank(uint.U128.from_u64(2520))).is_err()
+}
+
+test "deal4 random_with_id and random_fast produce valid round-tripping deals" {
+    let rng = cards.rng.Xoshiro256.from_seed(2026)
+    let seat_counts: [u64; 4] = [0, 0, 0, 0]
+
+    for _ in 0..1000u64 {
+        let (deal, id) = Deal4.random_with_id(mut rng)
+        assert deal.is_valid()
+        assert Deal4.rank(deal)? == id
+        for s in 0..4u64 {
+            if deal.hands[s].contains(cards.core.QUEEN_OF_SPADES) {
+                seat_counts[s] += 1
+            }
+        }
+    }
+    // Each seat should receive Q-spades roughly 250 times out of 1000
+    for s in 0..4u64 {
+        assert seat_counts[s] > 180 && seat_counts[s] < 320
+    }
+
+    for _ in 0..100u64 {
+        let fast = Deal4.random_fast(mut rng)
+        assert fast.is_valid()
+        let id = Deal4.rank(fast)?
+        assert Deal4.unrank(id)? == fast
+    }
+}
+
+test "property: deal4 unrank and rank round-trip across arbitrary U128 ids" (seed: u64, mut random: std.Tape) {
+    let rng = cards.rng.Xoshiro256.from_seed(seed ^ random.pick(1_000_000_000))
+    let id = rng.below_u128(deals_4x13())
+    let deal = Deal4.unrank(id)?
+    assert deal.is_valid()
+    assert Deal4.rank(deal)? == id
+}
+
+test "undetermined space matches brute-force count 87 and bijects all 87 worlds" {
+    // 9 cards (indices 0..8) with 3-bit opponent masks [7,7,7, 3,3, 5, 6,6, 1] and quotas (3,3,3)
+    // Mask bit 0 = opp 0, bit 1 = opp 1, bit 2 = opp 2
+    // Card 8 has mask 1 -> forced to opp 0!
+    let masks: [u8; 9] = [7, 7, 7, 3, 3, 5, 6, 6, 1]
+    let u_pool: cards.core.CardSet = cards.core.CardSet.empty()
+    let a0: cards.core.CardSet = cards.core.CardSet.empty()
+    let a1: cards.core.CardSet = cards.core.CardSet.empty()
+    let a2: cards.core.CardSet = cards.core.CardSet.empty()
+
+    for i in 0..9u8 {
+        let c = cards.core.Card.from_index_unchecked(i)
+        u_pool.insert(c)
+        let m = masks[i.to_u64()]
+        if (m & 1) != 0 { a0.insert(c) }
+        if (m & 2) != 0 { a1.insert(c) }
+        if (m & 4) != 0 { a2.insert(c) }
+    }
+
+    let empty = cards.core.CardSet.empty()
+    let space = UndeterminedSpace.build(u_pool, [empty, empty, empty], [3, 3, 3], [a0, a1, a2])
+    assert !space.is_empty()
+    assert space.count_u64() == 87
+    assert space.count() == uint.U128.from_u64(87)
+
+    let forced_card = cards.core.Card.from_index_unchecked(8)
+    for id in 0..87u64 {
+        let hands = space.unrank(uint.U128.from_u64(id))?
+        assert hands[0].len() == 3 && hands[1].len() == 3 && hands[2].len() == 3
+        assert hands[0].contains(forced_card)
+        assert hands[0].is_subset_of(a0)
+        assert hands[1].is_subset_of(a1)
+        assert hands[2].is_subset_of(a2)
+        assert hands[0].union(hands[1]).union(hands[2]) == u_pool
+        assert space.rank(hands)? == uint.U128.from_u64(id)
+    }
+    assert (try space.unrank(uint.U128.from_u64(87))).is_err()
+}
+
+test "undetermined space handles unconstrained 39-card deal, fixed cards, and Trick-1 QS deduction" {
+    // 1. Unconstrained start of hand: active seat holds all Clubs (13 cards), 39 cards undetermined
+    let my_hand = cards.core.CardSet.of_suit(.Clubs)
+    let u39 = my_hand.complement()
+    let empty = cards.core.CardSet.empty()
+    let full39 = UndeterminedSpace.build(u39, [empty, empty, empty], [13, 13, 13], [u39, u39, u39])
+    assert full39.count_u64() == C39_13 * C26_13
+
+    let rng = cards.rng.Xoshiro256.from_seed(777)
+    for _ in 0..32u64 {
+        let (hands, id) = full39.sample(mut rng)
+        assert full39.rank(hands)? == id
+        assert hands[0].len() == 13 && hands[1].len() == 13 && hands[2].len() == 13
+    }
+
+    // 2. Fixed passed card + Trick-1 penalty-only deduction:
+    // Opponent 0 has 1 fixed passed card (AH) and is restricted to Hearts + QS only.
+    let ah = cards.core.Card.parse("AH")?
+    let qs = cards.core.Card.parse("QS")?
+    let penalty_only = cards.core.CardSet.of_suit(.Hearts).with_card(qs)
+    let u_rem = u39.without_card(ah)
+    let constrained = UndeterminedSpace.build(
+        u_rem,
+        [cards.core.CardSet.singleton(ah), empty, empty],
+        [13, 13, 13],
+        [penalty_only, u_rem, u_rem],
+    )
+    // Opponent 0 needs 12 more cards from the 13 remaining penalty cards (12 Hearts + QS)
+    // -> C(13, 12) = 13 ways for opp 0, times C(26, 13) for opp 1 vs opp 2
+    assert constrained.count_u64() == 13u64 * C26_13
+    let (h_sample, sid) = constrained.sample(mut rng)
+    assert h_sample[0].contains(ah)
+    assert h_sample[0].is_subset_of(penalty_only)
+    assert constrained.rank(h_sample)? == sid
+
+    // 3. Impossible constraints (opp 0 needs 13 cards but only 5 allowed) -> count == 0
+    let tiny_allowed = cards.core.CardSet.from_bits_masked(0x001f_0000_0000_0000)
+    let impossible = UndeterminedSpace.build(u39, [empty, empty, empty], [13, 13, 13], [tiny_allowed, u39, u39])
+    assert impossible.is_empty()
+    assert impossible.count().is_zero()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_deal_zero_alloc_workload() -> u64 {
+    let rng = cards.rng.Xoshiro256.from_seed(555)
+    let acc: u64 = 0
+    for _ in 0..16u64 {
+        let (deal, id) = Deal4.random_with_id(mut rng)
+        let r = Deal4.rank(deal) ?? uint.U128.zero()
+        acc ^= id.low_u64() ^ r.low_u64()
+        let fast = Deal4.random_fast(mut rng)
+        acc ^= fast.hands[0].bits()
+    }
+    let my_hand = cards.core.CardSet.of_suit(.Clubs)
+    let u39 = my_hand.complement()
+    let empty = cards.core.CardSet.empty()
+    let space = UndeterminedSpace.build(u39, [empty, empty, empty], [13, 13, 13], [u39, u39, u39])
+    let (opps, sid) = space.sample(mut rng)
+    let check_id = space.rank(opps) ?? uint.U128.zero()
+    acc ^ sid.low_u64() ^ check_id.low_u64()
+}
+
+test "deal4 bijection, random dealing, and undetermined space perform zero heap allocations" {
+    assert run_deal_zero_alloc_workload() != 0
+}
