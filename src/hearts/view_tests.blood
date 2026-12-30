@@ -17,6 +17,7 @@ priv fn started(dir: PassDirection, mut rng: cards.rng.Xoshiro256) -> HeartsStat
 
 test "view: who played each card and who took it" {
     let rng = cards.rng.Xoshiro256.from_seed(71)
+    let plays: u64 = 0
     for _ in 0..20u64 {
         let state = started(.Hold, mut rng)
         let empty = cards.core.CardSet.empty()
@@ -38,8 +39,10 @@ test "view: who played each card and who took it" {
                 assert view.played_by == played
                 assert view.taken_by == taken
             }
+            plays += 1
         }
     }
+    assert plays == 20 * 52
 }
 
 test "view: the cards a player passed and was passed" {
@@ -61,6 +64,7 @@ test "view: the cards a player passed and was passed" {
 
 test "a sampled world looks the same to the player choosing, and makes sense to the others" {
     let rng = cards.rng.Xoshiro256.from_seed(73)
+    let plays: u64 = 0
     for dir in DIRECTIONS {
         for _ in 0..10u64 {
             let state = started(dir, mut rng)
@@ -80,7 +84,9 @@ test "a sampled world looks the same to the player choosing, and makes sense to 
                     assert (try world.undetermined_space(s).rank(others)).is_ok()
                 }
                 state.apply_play(random_play(state.legal_moves(), mut rng))?
+                plays += 1
             }
         }
     }
+    assert plays == 4 * 10 * 52
 }

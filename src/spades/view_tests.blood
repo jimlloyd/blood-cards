@@ -2,6 +2,7 @@ namespace cards.spades
 
 test "view: who played each card and who took it, and a sampled world looks the same" {
     let rng = cards.rng.Xoshiro256.from_seed(74)
+    let plays: u64 = 0
     for _ in 0..20u64 {
         let state = SpadesState.from_deal(cards.deal.Deal4.random_fast(mut rng), .North, SpadesRules.standard())
         while state.phase == .Bidding { state.apply_bid_legal(random_bid(mut rng)) }
@@ -30,6 +31,8 @@ test "view: who played each card and who took it, and a sampled world looks the 
                 assert view.played_by == played
                 assert view.taken_by == taken
             }
+            plays += 1
         }
     }
+    assert plays == 20 * 52
 }
