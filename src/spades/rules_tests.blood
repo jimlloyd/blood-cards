@@ -116,3 +116,17 @@ test "a forced spade lead narrows what the others may hold, and bidding closes a
     // East can hold only spades, so North sees just the 26 red cards split between South and West.
     assert st.undetermined_space(.North).count_u64() == 10_400_600
 }
+
+test "match: exactly at the floor plays on, one point below ends it" {
+    // N/S bid 4 and take 2, which costs 40.
+    let at = SpadesMatchState.new(suits_deal(), SpadesRules.standard())
+    at.team_scores = [-160, 0]
+    finish(mut at, 2)
+    assert at.team_scores[0] == -200 && !at.match_over
+
+    let below = SpadesMatchState.new(suits_deal(), SpadesRules.standard())
+    below.team_scores = [-161, 0]
+    finish(mut below, 2)
+    assert below.team_scores[0] == -201 && below.match_over
+    assert (below.winner_team() ?? 9) == 1
+}
