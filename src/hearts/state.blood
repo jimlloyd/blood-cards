@@ -1,0 +1,409 @@
+namespace cards.hearts
+
+/// Imperfect-information observation of a Hearts hand from a single seat's perspective.
+///
+/// Exposes only information legally visible to `seat` (own hand, cards passed by `seat`,
+/// played cards, current trick, public points, voids, and broken-hearts status).
+@derive(Copy, Eq, Show)
+pub struct HeartsView {
+    pub seat: cards.core.Seat
+    pub hand: cards.core.CardSet
+    pub passed_by_me: cards.core.CardSet
+    pub played: cards.core.CardSet
+    pub voids: [u8; 4]
+    pub penalty_only_trick1: u8
+    pub hand_sizes: [u8; 4]
+    pub trick: cards.trick.Trick
+    pub points_taken: [u8; 4]
+    pub phase: HeartsPhase
+    pub trick_no: u8
+    pub hearts_broken: bool
+    pub pass_dir: PassDirection
+    pub rules: HeartsRules
+}
+
+/// Complete state of a single 4-player Hearts hand.
+///
+/// Zero heap allocations. `deal_id: uint.U128` is intentionally kept alongside
+/// rather than inside `HeartsState` to keep hot simulation state lean.
+@derive(Eq, Show)
+pub struct HeartsState {
+    pub hands: [cards.core.CardSet; 4]
+    pub played: cards.core.CardSet
+    pub voids: [u8; 4]
+    pub penalty_only_trick1: u8
+    pub passed_out: [cards.core.CardSet; 4]
+    pub trick: cards.trick.Trick
+    pub points_taken: [u8; 4]
+    pub jack_diamond_winner: u8
+    pub phase: HeartsPhase
+    pub trick_no: u8
+    pub hearts_broken: bool
+    pub pass_dir: PassDirection
+    pub rules: HeartsRules
+}
+
+priv fn find_two_of_clubs_holder(hands: [cards.core.CardSet; 4]) -> cards.core.Seat {
+    for s in cards.core.ALL_SEATS {
+        if hands[s.index()].contains(cards.core.TWO_OF_CLUBS) {
+            return s
+        }
+    }
+    .North
+}
+
+/// Creates a Hearts hand from a valid 4-player deal with the specified passing direction and rules.
+pub fn HeartsState.from_deal(
+    deal: cards.deal.Deal4,
+    pass_dir: PassDirection,
+    rules: HeartsRules,
+) -> HeartsState {
+    let empty = cards.core.CardSet.empty()
+    let leader = find_two_of_clubs_holder(deal.hands)
+    let phase: HeartsPhase = if pass_dir == .Hold { .Playing } else { .Passing }
+    HeartsState {
+        hands: deal.hands,
+        played: empty,
+        voids: [0; 4],
+        penalty_only_trick1: 0,
+        passed_out: [empty; 4],
+        trick: cards.trick.Trick.new(leader),
+        points_taken: [0; 4],
+        jack_diamond_winner: 4,
+        phase,
+        trick_no: 0,
+        hearts_broken: false,
+        pass_dir,
+        rules,
+    }
+}
+
+/// Creates a single-hand Hearts state with no passing (`PassDirection.Hold`), the default for single-hand Monte Carlo.
+pub fn HeartsState.single_hand(deal: cards.deal.Deal4, rules: HeartsRules) -> HeartsState {
+    HeartsState.from_deal(deal, .Hold, rules)
+}
+
+/// Returns the seat whose turn it is to play during the `Playing` phase.
+pub fn HeartsState.current_seat(state: HeartsState) -> cards.core.Seat {
+    state.trick.current_seat()
+}
+
+/// Returns true iff all 13 tricks have been played.
+pub fn HeartsState.is_hand_over(state: HeartsState) -> bool {
+    state.phase == .HandOver
+}
+
+/// Applies 4 pre-validated 3-card passes atomically and transitions to `Playing`.
+pub fn HeartsState.apply_passes_legal(
+    mut state: HeartsState,
+    passes: [cards.core.CardSet; 4],
+) {
+    let next_hands: [cards.core.CardSet; 4] = state.hands
+    for s in cards.core.ALL_SEATS {
+        let idx = s.index()
+        next_hands[idx] = next_hands[idx].difference(passes[idx])
+    }
+    for s in cards.core.ALL_SEATS {
+        let recip = state.pass_dir.recipient(s)
+        next_hands[recip.index()] = next_hands[recip.index()].union(passes[s.index()])
+    }
+    state.hands = next_hands
+    state.passed_out = passes
+    let leader = find_two_of_clubs_holder(state.hands)
+    state.trick = cards.trick.Trick.new(leader)
+    state.phase = .Playing
+}
+
+/// Applies all 4 simultaneous 3-card passes atomically and transitions to `Playing`.
+pub fn HeartsState.apply_passes(
+    mut state: HeartsState,
+    passes: [cards.core.CardSet; 4],
+) fails { IllegalPass } {
+    if state.phase != .Passing {
+        fail IllegalPass {}
+    }
+    for i in 0..4u64 {
+        if passes[i].len() != 3 || !passes[i].is_subset_of(state.hands[i]) {
+            fail IllegalPass {}
+        }
+    }
+    state.apply_passes_legal(passes)
+}
+
+/// Computes the exact legal-move bitmask for the active seat in O(1) bitwise operations.
+pub fn HeartsState.legal_moves(state: HeartsState) -> cards.core.CardSet {
+    if state.phase != .Playing {
+        return cards.core.CardSet.empty()
+    }
+    let seat = state.current_seat()
+    let hand = state.hands[seat.index()]
+
+    if state.trick.is_empty() {
+        if state.trick_no == 0 {
+            return cards.core.CardSet.singleton(cards.core.TWO_OF_CLUBS)
+        }
+        if state.hearts_broken {
+            return hand
+        }
+        let non_hearts = hand.difference(cards.core.CardSet.of_suit(.Hearts))
+        if !non_hearts.is_empty() {
+            return non_hearts
+        }
+        return hand
+    }
+
+    let in_suit = hand.cards_of_suit(state.trick.lead_suit)
+    if !in_suit.is_empty() {
+        return in_suit
+    }
+    if state.trick_no == 0 && state.rules.no_points_on_trick_one {
+        let non_penalty = hand.difference(penalty_cards_set())
+        if !non_penalty.is_empty() {
+            return non_penalty
+        }
+    }
+    hand
+}
+
+/// Applies an already-verified legal card play in the hot simulation loop.
+pub fn HeartsState.apply_play_legal(mut state: HeartsState, card: cards.core.Card) {
+    let seat = state.current_seat()
+    let s_idx = seat.index()
+
+    // Deductive hard-constraint tracking
+    if state.trick.is_empty() {
+        if !state.hearts_broken && card.suit() == .Hearts {
+            // Forced to lead Hearts before Hearts were broken -> void in all 3 other suits.
+            state.voids[s_idx] |= cards.trick.mark_only_suit(.Hearts)
+        }
+    } else if card.suit() != state.trick.lead_suit {
+        state.voids[s_idx] = cards.trick.mark_void(state.voids[s_idx], state.trick.lead_suit)
+        if state.trick_no == 0 && state.rules.no_points_on_trick_one && card_points(card) > 0 {
+            // Discarded a penalty card on Trick 1 -> entire hand was penalty cards only!
+            state.penalty_only_trick1 |= 1u8 << seat.to_u8()
+            state.voids[s_idx] |= cards.trick.suit_void_bit(.Clubs) | cards.trick.suit_void_bit(.Diamonds)
+        }
+    }
+
+    // Breaking Hearts
+    if card.suit() == .Hearts || (state.rules.queen_breaks_hearts && card == cards.core.QUEEN_OF_SPADES) {
+        state.hearts_broken = true
+    }
+
+    state.hands[s_idx].remove(card)
+    state.played.insert(card)
+    let _ = state.trick.play_no_trump(card)
+
+    if state.trick.is_complete() {
+        let winner = state.trick.winning_seat
+        state.points_taken[winner.index()] += trick_penalty_points(state.trick)
+        if state.trick.played_set().contains(cards.core.JACK_OF_DIAMONDS) {
+            state.jack_diamond_winner = winner.to_u8()
+        }
+        state.trick_no += 1
+        if state.trick_no >= 13 {
+            state.phase = .HandOver
+        } else {
+            state.trick = cards.trick.Trick.new(winner)
+        }
+    }
+}
+
+/// Validates and applies a card play, failing with `IllegalMove` if not legal.
+pub fn HeartsState.apply_play(mut state: HeartsState, card: cards.core.Card) fails { IllegalMove } {
+    if !state.legal_moves().contains(card) {
+        fail IllegalMove {}
+    }
+    state.apply_play_legal(card)
+}
+
+/// Computes the final signed hand scores for all 4 seats (including Shoot the Moon & optional JD).
+pub fn HeartsState.hand_scores(state: HeartsState) -> [i16; 4] {
+    let scores: [i16; 4] = [0; 4]
+    let shooter: u64 = 4
+    for i in 0..4u64 {
+        if state.points_taken[i] == 26 {
+            shooter = i
+        }
+    }
+    if shooter < 4 {
+        match state.rules.moon_scoring {
+            .AddToOpponents => {
+                for i in 0..4u64 {
+                    scores[i] = if i == shooter { 0 } else { 26 }
+                }
+            }
+            .SubtractFromShooter => {
+                for i in 0..4u64 {
+                    scores[i] = if i == shooter { -26 } else { 0 }
+                }
+            }
+        }
+    } else {
+        for i in 0..4u64 {
+            scores[i] = state.points_taken[i].to_i16()
+        }
+    }
+    if state.rules.jack_of_diamonds && state.jack_diamond_winner < 4 {
+        scores[state.jack_diamond_winner.to_u64()] -= 10
+    }
+    scores
+}
+
+/// Returns the imperfect-information observation legally visible to `seat`.
+pub fn HeartsState.observation(state: HeartsState, seat: cards.core.Seat) -> HeartsView {
+    HeartsView {
+        seat,
+        hand: state.hands[seat.index()],
+        passed_by_me: state.passed_out[seat.index()],
+        played: state.played,
+        voids: state.voids,
+        penalty_only_trick1: state.penalty_only_trick1,
+        hand_sizes: [
+            state.hands[0].len(),
+            state.hands[1].len(),
+            state.hands[2].len(),
+            state.hands[3].len(),
+        ],
+        trick: state.trick,
+        points_taken: state.points_taken,
+        phase: state.phase,
+        trick_no: state.trick_no,
+        hearts_broken: state.hearts_broken,
+        pass_dir: state.pass_dir,
+        rules: state.rules,
+    }
+}
+
+/// Builds the exact mid-game `UndeterminedSpace` from `seat`'s perspective.
+///
+/// Opponents are ordered clockwise from `seat`: `[seat.next(), seat.partner(), seat.prev()]`.
+/// Incorporates all hard logical constraints:
+/// 1. Played cards and `seat`'s own hand.
+/// 2. Known unplayed cards passed by `seat` to `pass_dir.recipient(seat)`.
+/// 3. Opponent remaining hand sizes.
+/// 4. Follow-suit voids and forced-Hearts-lead voids.
+/// 5. Trick-1 penalty-only discard deductions (restricting that opponent to Hearts + QS).
+pub fn HeartsState.undetermined_space(
+    state: HeartsState,
+    seat: cards.core.Seat,
+) -> cards.deal.UndeterminedSpace {
+    let opps: [cards.core.Seat; 3] = [seat.next(), seat.partner(), seat.prev()]
+    let empty = cards.core.CardSet.empty()
+    let fixed: [cards.core.CardSet; 3] = [empty; 3]
+    let hand_sizes: [u8; 3] = [0; 3]
+    let allowed: [cards.core.CardSet; 3] = [empty; 3]
+
+    // Known unplayed cards that `seat` passed to their pass recipient
+    if state.pass_dir != .Hold {
+        let recip = state.pass_dir.recipient(seat)
+        let unplayed_passed = state.passed_out[seat.index()].difference(state.played)
+        for k in 0..3u64 {
+            if opps[k] == recip {
+                fixed[k] = unplayed_passed
+            }
+        }
+    }
+
+    let all_fixed = fixed[0].union(fixed[1]).union(fixed[2])
+    let my_hand = state.hands[seat.index()]
+    let undetermined = cards.core.CardSet.full_deck()
+        .difference(state.played)
+        .difference(my_hand)
+        .difference(all_fixed)
+
+    let penalty = penalty_cards_set()
+    for k in 0..3u64 {
+        let opp = opps[k]
+        let o_idx = opp.index()
+        hand_sizes[k] = state.hands[o_idx].len()
+        let mask = cards.trick.allowed_cards_from_voids(state.voids[o_idx])
+        if (state.penalty_only_trick1 & (1u8 << opp.to_u8())) != 0 {
+            mask = mask.intersect(penalty)
+        }
+        allowed[k] = mask
+    }
+
+    cards.deal.UndeterminedSpace.build(undetermined, fixed, hand_sizes, allowed)
+}
+
+/// Returns a cloned `HeartsState` with the 3 opponents' hands replaced by `opp_hands`
+/// (in clockwise order `[seat.next(), seat.partner(), seat.prev()]`), for mid-game rollouts.
+pub fn HeartsState.with_opponent_hands(
+    state: HeartsState,
+    seat: cards.core.Seat,
+    opp_hands: [cards.core.CardSet; 3],
+) -> HeartsState {
+    let next = state.clone()
+    next.hands[seat.next().index()] = opp_hands[0]
+    next.hands[seat.partner().index()] = opp_hands[1]
+    next.hands[seat.prev().index()] = opp_hands[2]
+    next
+}
+
+/// Multi-hand 4-player Hearts match state (plays until a seat reaches `rules.target_score`).
+@derive(Eq, Show)
+pub struct HeartsMatchState {
+    pub scores: [i16; 4]
+    pub hand_no: u16
+    pub rules: HeartsRules
+    pub hand: HeartsState
+    pub match_over: bool
+}
+
+/// Starts a new Hearts match with the first deal (Hand 0 = Pass Left).
+pub fn HeartsMatchState.new(first_deal: cards.deal.Deal4, rules: HeartsRules) -> HeartsMatchState {
+    let pass_dir = PassDirection.for_hand(0)
+    HeartsMatchState {
+        scores: [0; 4],
+        hand_no: 0,
+        rules,
+        hand: HeartsState.from_deal(first_deal, pass_dir, rules),
+        match_over: false,
+    }
+}
+
+/// Records the completed current hand's scores into the match totals and checks match termination.
+pub fn HeartsMatchState.finish_hand(mut m: HeartsMatchState) {
+    let hs = m.hand.hand_scores()
+    let reached: bool = false
+    for i in 0..4u64 {
+        m.scores[i] += hs[i]
+        if m.scores[i] >= m.rules.target_score {
+            reached = true
+        }
+    }
+    m.hand_no += 1
+    if reached {
+        m.match_over = true
+    }
+}
+
+/// Starts the next hand in the match using `next_deal` and the next rotating `PassDirection`.
+pub fn HeartsMatchState.start_next_hand(mut m: HeartsMatchState, next_deal: cards.deal.Deal4) {
+    let pass_dir = PassDirection.for_hand(m.hand_no)
+    m.hand = HeartsState.from_deal(next_deal, pass_dir, m.rules)
+}
+
+/// Returns the lowest cumulative score in the match.
+pub fn HeartsMatchState.lowest_score(m: HeartsMatchState) -> i16 {
+    let best: i16 = m.scores[0]
+    for i in 1..4u64 {
+        if m.scores[i] < best {
+            best = m.scores[i]
+        }
+    }
+    best
+}
+
+/// Returns a 4-bit mask of winning seats (seats tied for lowest cumulative score).
+pub fn HeartsMatchState.winner_mask(m: HeartsMatchState) -> u8 {
+    let best = m.lowest_score()
+    let mask: u8 = 0
+    for i in 0..4u64 {
+        if m.scores[i] == best {
+            mask |= 1u8 << i.to_u8()
+        }
+    }
+    mask
+}

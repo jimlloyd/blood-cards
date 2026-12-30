@@ -1,0 +1,152 @@
+namespace cards.trick
+
+/// A single trick in progress or completed (4-player trick-taking games).
+///
+/// Compact `@derive(Copy)` value type (12 bytes) updated incrementally on each play.
+@derive(Copy, Eq, Show)
+pub struct Trick {
+    pub leader: cards.core.Seat = .North
+    pub count: u8 = 0
+    pub cards: [u8; 4] = [0; 4]
+    pub lead_suit: cards.core.Suit = .Clubs
+    pub winning_seat: cards.core.Seat = .North
+    pub winning_card: u8 = 0
+}
+
+/// Starts a fresh empty trick led by `leader`.
+pub fn Trick.new(leader: cards.core.Seat) -> Trick {
+    Trick {
+        leader,
+        count: 0,
+        cards: [0; 4],
+        lead_suit: .Clubs,
+        winning_seat: leader,
+        winning_card: 0,
+    }
+}
+
+/// Returns true if no cards have been played to this trick yet.
+pub fn Trick.is_empty(t: Trick) -> bool {
+    t.count == 0
+}
+
+/// Returns true if all 4 seats have played to this trick.
+pub fn Trick.is_complete(t: Trick) -> bool {
+    t.count == 4
+}
+
+/// Returns the seat whose turn it is to play next in this trick.
+pub fn Trick.current_seat(t: Trick) -> cards.core.Seat {
+    t.leader.advance(t.count)
+}
+
+/// Returns the card played at play position `play_idx` (0..count-1), or `.None`.
+pub fn Trick.card_at(t: Trick, play_idx: u8) -> Option<cards.core.Card> {
+    if play_idx >= t.count {
+        return .None
+    }
+    .Some(cards.core.Card.from_index_unchecked(t.cards[play_idx.to_u64()]))
+}
+
+/// Returns the currently winning card, or `.None` if the trick is empty.
+pub fn Trick.current_winner_card(t: Trick) -> Option<cards.core.Card> {
+    if t.count == 0 {
+        return .None
+    }
+    .Some(cards.core.Card.from_index_unchecked(t.winning_card))
+}
+
+/// Returns a CardSet of all cards played in this trick so far.
+pub fn Trick.played_set(t: Trick) -> cards.core.CardSet {
+    let set: cards.core.CardSet = cards.core.CardSet.empty()
+    for i in 0..t.count.to_u64() {
+        set.insert(cards.core.Card.from_index_unchecked(t.cards[i]))
+    }
+    set
+}
+
+/// Plays `card` onto the trick under no-trump rules (highest card of `lead_suit` wins).
+/// Returns the seat that played the card.
+pub fn Trick.play_no_trump(mut t: Trick, card: cards.core.Card) -> cards.core.Seat requires t.count < 4 {
+    let seat = t.current_seat()
+    let idx: u8 = card.index()
+    t.cards[t.count.to_u64()] = idx
+    if t.count == 0 {
+        t.lead_suit = card.suit()
+        t.winning_seat = seat
+        t.winning_card = idx
+    } else if card.suit() == t.lead_suit && idx > t.winning_card {
+        t.winning_seat = seat
+        t.winning_card = idx
+    }
+    t.count += 1
+    seat
+}
+
+/// Plays `card` onto the trick with a trump suit (highest trump wins; else highest of `lead_suit`).
+/// Returns the seat that played the card.
+pub fn Trick.play_with_trump(
+    mut t: Trick,
+    card: cards.core.Card,
+    trump: cards.core.Suit,
+) -> cards.core.Seat requires t.count < 4 {
+    let seat = t.current_seat()
+    let idx: u8 = card.index()
+    t.cards[t.count.to_u64()] = idx
+    if t.count == 0 {
+        t.lead_suit = card.suit()
+        t.winning_seat = seat
+        t.winning_card = idx
+    } else {
+        let win_suit = cards.core.Card.from_index_unchecked(t.winning_card).suit()
+        let play_suit = card.suit()
+        if play_suit == trump {
+            if win_suit != trump || idx > t.winning_card {
+                t.winning_seat = seat
+                t.winning_card = idx
+            }
+        } else if win_suit != trump && play_suit == t.lead_suit && idx > t.winning_card {
+            t.winning_seat = seat
+            t.winning_card = idx
+        }
+    }
+    t.count += 1
+    seat
+}
+
+/// Standard follow-suit legality filter: must follow `lead_suit` if holding any; else any card.
+pub fn follow_suit_legal(hand: cards.core.CardSet, lead_suit: cards.core.Suit) -> cards.core.CardSet {
+    let in_suit = hand.cards_of_suit(lead_suit)
+    if !in_suit.is_empty() { in_suit } else { hand }
+}
+
+/// Returns the single bit (in a 4-bit suit void mask) representing `suit`.
+pub fn suit_void_bit(suit: cards.core.Suit) -> u8 {
+    1u8 << suit.to_u8()
+}
+
+/// Returns true if `suit` is marked void in `void_mask`.
+pub fn is_marked_void(void_mask: u8, suit: cards.core.Suit) -> bool {
+    (void_mask & suit_void_bit(suit)) != 0
+}
+
+/// Marks `suit` as void in `void_mask`.
+pub fn mark_void(void_mask: u8, suit: cards.core.Suit) -> u8 {
+    void_mask | suit_void_bit(suit)
+}
+
+/// Returns a void mask marking all three suits OTHER than `suit` as void.
+/// Used when a player is forced to lead a broken-restricted suit (Hearts or Spades).
+pub fn mark_only_suit(suit: cards.core.Suit) -> u8 {
+    0x0fu8 & ~suit_void_bit(suit)
+}
+
+/// Converts a 4-bit suit void mask into the CardSet of all cards in non-void suits.
+pub fn allowed_cards_from_voids(void_mask: u8) -> cards.core.CardSet {
+    let bits: u64 = 0
+    if (void_mask & 1) == 0 { bits |= cards.core.CLUBS_BITS }
+    if (void_mask & 2) == 0 { bits |= cards.core.DIAMONDS_BITS }
+    if (void_mask & 4) == 0 { bits |= cards.core.HEARTS_BITS }
+    if (void_mask & 8) == 0 { bits |= cards.core.SPADES_BITS }
+    cards.core.CardSet.from_bits_masked(bits)
+}

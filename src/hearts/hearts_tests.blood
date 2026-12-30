@@ -1,0 +1,187 @@
+namespace cards.hearts
+
+test "hearts trick 1 mandatory 2C lead, no-blood rule, and QS breaks hearts" {
+    // Deal 0: North = all Clubs, East = all Diamonds, South = all Hearts, West = all Spades
+    let deal = cards.deal.Deal4.unrank(uint.U128.zero())?
+    let state = HeartsState.single_hand(deal, HeartsRules.standard())
+    assert state.phase == .Playing
+    assert state.current_seat() == .North
+    assert state.legal_moves() == cards.core.CardSet.singleton(cards.core.TWO_OF_CLUBS)
+
+    // North leads 2C
+    state.apply_play(cards.core.TWO_OF_CLUBS)?
+    // East has only Diamonds (all non-penalty) -> all 13 Diamonds legal
+    assert state.legal_moves() == cards.core.CardSet.of_suit(.Diamonds)
+    state.apply_play(cards.core.Card.parse("2D")?)?
+    assert cards.trick.is_marked_void(state.voids[1], .Clubs)
+
+    // South has ONLY Hearts (all-penalty exception on Trick 1!) -> all 13 Hearts legal!
+    assert state.legal_moves() == cards.core.CardSet.of_suit(.Hearts)
+    state.apply_play(cards.core.Card.parse("2H")?)?
+    assert state.hearts_broken
+    assert (state.penalty_only_trick1 & (1u8 << 2)) != 0
+
+    // West has all Spades -> cannot play QS on Trick 1 because 12 non-penalty Spades exist
+    let west_legal = state.legal_moves()
+    assert west_legal.len() == 12
+    assert !west_legal.contains(cards.core.QUEEN_OF_SPADES)
+    state.apply_play(cards.core.Card.parse("2S")?)?
+    assert state.trick_no == 1
+    assert state.points_taken[0] == 1
+    assert state.current_seat() == .North
+}
+
+test "hearts queen of spades breaks hearts when configured" {
+    let deal = cards.deal.Deal4.unrank(uint.U128.zero())?
+    let r_breaks = HeartsRules { no_points_on_trick_one: false, queen_breaks_hearts: true }
+    let s1 = HeartsState.single_hand(deal, r_breaks)
+    s1.apply_play(cards.core.TWO_OF_CLUBS)?
+    s1.apply_play(cards.core.Card.parse("2D")?)?
+    // Give South a non-heart? No, just test West playing QS on Trick 1 when no_points_on_trick_one=false
+    // Play a Diamond/Club? South only has Hearts, so instead test on a custom deal where West plays QS first:
+    let h0 = cards.core.CardSet.of_suit(.Clubs)
+    let h1 = cards.core.CardSet.of_suit(.Spades)
+    let h2 = cards.core.CardSet.of_suit(.Diamonds)
+    let h3 = cards.core.CardSet.of_suit(.Hearts)
+    let custom = cards.deal.Deal4 { hands: [h0, h1, h2, h3] }
+
+    let st_yes = HeartsState.single_hand(custom, r_breaks)
+    st_yes.apply_play(cards.core.TWO_OF_CLUBS)?
+    st_yes.apply_play(cards.core.QUEEN_OF_SPADES)?
+    assert st_yes.hearts_broken
+
+    let r_no = HeartsRules { no_points_on_trick_one: false, queen_breaks_hearts: false }
+    let st_no = HeartsState.single_hand(custom, r_no)
+    st_no.apply_play(cards.core.TWO_OF_CLUBS)?
+    st_no.apply_play(cards.core.QUEEN_OF_SPADES)?
+    assert !st_no.hearts_broken
+}
+
+test "hearts shoot the moon scoring and optional jack of diamonds" {
+    let deal = cards.deal.Deal4.unrank(uint.U128.zero())?
+    let st = HeartsState.single_hand(deal, HeartsRules.standard())
+    // North has all Clubs, so North wins all 13 tricks (taking all 26 penalty points + JD)
+    let rng = cards.rng.Xoshiro256.from_seed(1)
+    let scores = play_hand_random(mut st, mut rng)
+    assert st.is_hand_over()
+    assert st.points_taken[0] == 26
+    assert scores[0] == 0 && scores[1] == 26 && scores[2] == 26 && scores[3] == 26
+
+    let st_sub = HeartsState.single_hand(
+        deal,
+        HeartsRules { moon_scoring: .SubtractFromShooter, jack_of_diamonds: true },
+    )
+    let scores_sub = play_hand_random(mut st_sub, mut rng)
+    assert scores_sub[0] == -36 && scores_sub[1] == 0 && scores_sub[2] == 0 && scores_sub[3] == 0
+}
+
+test "hearts passing fixes known unplayed passed cards in undetermined_space" {
+    let rng = cards.rng.Xoshiro256.from_seed(42)
+    let (deal, _) = cards.deal.Deal4.random_with_id(mut rng)
+    let state = HeartsState.from_deal(deal, .Left, HeartsRules.standard())
+    assert state.phase == .Passing
+
+    let passes: [cards.core.CardSet; 4] = [
+        heuristic_pass(state.hands[0]),
+        heuristic_pass(state.hands[1]),
+        heuristic_pass(state.hands[2]),
+        heuristic_pass(state.hands[3]),
+    ]
+    state.apply_passes(passes)?
+    assert state.phase == .Playing
+
+    // From North's perspective, East (opp 0) MUST hold all 3 cards North passed to East
+    let space = state.undetermined_space(.North)
+    assert !space.is_empty()
+    let (sample_opps, sid) = space.sample(mut rng)
+    assert passes[0].is_subset_of(sample_opps[0])
+    assert space.rank(sample_opps)? == sid
+
+    // True opponent hands MUST be valid in North's undetermined_space
+    let true_opps: [cards.core.CardSet; 3] = [state.hands[1], state.hands[2], state.hands[3]]
+    let _ = space.rank(true_opps)?
+}
+
+test "hearts real-world containment invariant across simulated mid-game states" {
+    let rng = cards.rng.Xoshiro256.from_seed(999)
+    for hand_idx in 0..12u16 {
+        let (deal, _) = cards.deal.Deal4.random_with_id(mut rng)
+        let dir = PassDirection.for_hand(hand_idx)
+        let state = HeartsState.from_deal(deal, dir, HeartsRules.standard())
+        if state.phase == .Passing {
+            let passes: [cards.core.CardSet; 4] = [
+                heuristic_pass(state.hands[0]),
+                heuristic_pass(state.hands[1]),
+                heuristic_pass(state.hands[2]),
+                heuristic_pass(state.hands[3]),
+            ]
+            state.apply_passes(passes)?
+        }
+
+        let step: u64 = 0
+        while state.phase == .Playing {
+            // Check every 8th play (including late-hand tricks with many voids!)
+            if step % 8 == 0 {
+                let seat = state.current_seat()
+                let space = state.undetermined_space(seat)
+                assert !space.is_empty()
+                let true_opps: [cards.core.CardSet; 3] = [
+                    state.hands[seat.next().index()],
+                    state.hands[seat.partner().index()],
+                    state.hands[seat.prev().index()],
+                ]
+                let true_id = space.rank(true_opps)?
+                let unranked = space.unrank(true_id)?
+                assert unranked[0] == true_opps[0]
+                assert unranked[1] == true_opps[1]
+                assert unranked[2] == true_opps[2]
+            }
+            let card = heuristic_play(state)
+            state.apply_play(card)?
+            step += 1
+        }
+
+        // Total penalty points taken across all 4 seats is always 26
+        let total_pts: u8 = state.points_taken[0]
+            + state.points_taken[1]
+            + state.points_taken[2]
+            + state.points_taken[3]
+        assert total_pts == 26
+    }
+}
+
+test "hearts multi-hand match rotates passing and terminates at target score" {
+    let rng = cards.rng.Xoshiro256.from_seed(31415)
+    let (first_deal, _) = cards.deal.Deal4.random_with_id(mut rng)
+    let m = HeartsMatchState.new(first_deal, HeartsRules.standard())
+
+    while !m.match_over {
+        let _ = play_hand_heuristic(mut m.hand)
+        m.finish_hand()
+        if !m.match_over {
+            let (next_deal, _) = cards.deal.Deal4.random_with_id(mut rng)
+            m.start_next_hand(next_deal)
+        }
+    }
+    assert m.hand_no >= 4
+    assert m.winner_mask() != 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hearts_zero_alloc_workload() -> i64 {
+    let rng = cards.rng.Xoshiro256.from_seed(2026)
+    let total: i64 = 0
+    for _ in 0..8u64 {
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        let st1 = HeartsState.single_hand(deal, HeartsRules.standard())
+        let s1 = play_hand_random(mut st1, mut rng)
+        let st2 = HeartsState.single_hand(deal, HeartsRules.standard())
+        let s2 = play_hand_heuristic(mut st2)
+        total += s1[0].to_i64() + s2[0].to_i64()
+    }
+    total
+}
+
+test "hearts full hand simulations perform zero heap allocations" {
+    assert run_hearts_zero_alloc_workload() >= 0
+}
