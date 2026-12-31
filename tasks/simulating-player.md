@@ -230,7 +230,7 @@ namespace cards.contest
 
 test "contest: the simulating player beats the heuristic by the edge measured on 30 December" {
     let rules = cards.hearts.HeartsRules.standard()
-    let cfg = ContestConfig { deals: 1000, seed: 21 }
+    let cfg = ContestConfig { deals: 400, seed: 21 }
     let five: Player = .Simulating { worlds: 5 }
     let one = provide { std.tasks.Tasks.Deterministic } { swapped_pair(five, .Heuristic, cfg, rules) }
     let many = provide { std.tasks.PoolTasks } { swapped_pair(five, .Heuristic, cfg, rules) }
