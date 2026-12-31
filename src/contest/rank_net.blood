@@ -69,7 +69,7 @@ pub fn RankNet.load(file: [u8]) -> RankNet fails { std.Malformed, std.NotFound }
         layers.push(RankLayer { along, own, every, scale, shift })
     }
     let last = weights(file, "last", width)?
-    if last.outs != 4 && last.outs != 5 { fail std.Malformed { at: 0 } }
+    if last.outs != 1 && last.outs != 4 && last.outs != 5 { fail std.Malformed { at: 0 } }
     let last_by_output = floats(tensor(file, "last.weight")?)
     RankNet { width, kind, first, layers, last, last_by_output }
 }
@@ -228,7 +228,7 @@ pub fn WindowNet.load(file: [u8]) -> WindowNet fails { std.Malformed, std.NotFou
     let last_by_output = floats(tensor(file, "last.weight")?)
     let last_bias = floats(tensor(file, "last.bias")?)
     let outs = last_bias.len()
-    if look.outs > MAX_WIDTH || dense.outs > MAX_WIDTH || (outs != 208 && outs != 260) || last_by_output.len() != outs * dense.outs {
+    if look.outs > MAX_WIDTH || dense.outs > MAX_WIDTH || (outs != 52 && outs != 208 && outs != 260) || last_by_output.len() != outs * dense.outs {
         fail std.Malformed { at: 0 }
     }
     WindowNet { ranks, places, look, dense, last_by_output, last_bias }

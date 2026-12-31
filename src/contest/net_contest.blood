@@ -12,7 +12,8 @@ pub struct Net {
     pub b0: Vec<f32>
     pub c: Vec<f32>
     pub c0: Vec<f32>
-    /// Outputs a card: 4 for the first trial's net, 5 for one that predicts the queen apart from the hearts.
+    /// Outputs a card: 4 for the first trial's net, 5 for one that predicts the queen apart from the hearts, 1 for one
+    /// that predicts the edge alone.
     pub outs: u64
     /// A net that reads along the ranks. It is then the whole net, and the layers above are empty.
     pub ranks: Option<RankNet>
@@ -38,6 +39,15 @@ pub fn tensor(file: [u8], name: str) -> Vec<u8> fails { std.Malformed, std.NotFo
     out
 }
 
+/// Whether `file` has a tensor of this name.
+pub fn has_tensor(file: [u8], name: str) -> bool fails { std.Malformed } {
+    let r = std.bytes.Reader.new(file)
+    let n = r.u64_le() ?? 0
+    let head = std.text.from_utf8_slice(file[8..8 + n])?
+    let end = head.len()
+    (head.find("\"${name}\"") ?? end) != end
+}
+
 pub fn floats(raw: Vec<u8>) -> Vec<f32> {
     let r = std.bytes.Reader.new(raw)
     let out: Vec<f32> = Vec.with_capacity(raw.len() / 4)
@@ -60,13 +70,18 @@ pub fn Net.load(file: [u8]) -> Net fails { std.Malformed, std.NotFound } {
         let window = WindowNet.load(file)?
         return Net { width: 0, a: [], a0: [], b: [], b0: [], c: [], c0: [], outs: window.outs(), ranks: .None, window: .Some(window) }
     }
-    let a = floats(tensor(file, "l1.weight")?)
-    let b = floats(tensor(file, "l2.weight")?)
-    let a0 = floats(tensor(file, "l1.bias")?)
+    // The trainer's own names, or the ones its export gives them.
+    let named = has_tensor(file, "net.0.weight")?
+    let l1 = if named { "net.0" } else { "l1" }
+    let l2 = if named { "net.2" } else { "l2" }
+    let l3 = if named { "net.4" } else { "l3" }
+    let a = floats(tensor(file, "${l1}.weight")?)
+    let b = floats(tensor(file, "${l2}.weight")?)
+    let a0 = floats(tensor(file, "${l1}.bias")?)
     let width = a0.len()
-    let c0 = floats(tensor(file, "l3.bias")?)
+    let c0 = floats(tensor(file, "${l3}.bias")?)
     let outs = c0.len() / 52
-    if (outs != 4 && outs != 5) || c0.len() != outs * 52 { fail std.Malformed { at: 0 } }
+    if (outs != 1 && outs != 4 && outs != 5) || c0.len() != outs * 52 { fail std.Malformed { at: 0 } }
     if width == 0 || width > MAX_WIDTH || a.len() != width * 525 || b.len() != width * width {
         fail std.Malformed { at: 0 }
     }
@@ -75,8 +90,8 @@ pub fn Net.load(file: [u8]) -> Net fails { std.Malformed, std.NotFound } {
         a: turned(a, width, 525),
         a0,
         b: turned(b, width, width),
-        b0: floats(tensor(file, "l2.bias")?),
-        c: floats(tensor(file, "l3.weight")?),
+        b0: floats(tensor(file, "${l2}.bias")?),
+        c: floats(tensor(file, "${l3}.weight")?),
         c0,
         outs,
         ranks: .None,
@@ -92,8 +107,12 @@ pub fn Net.duplicate(net: Net) -> Net {
 
 priv fn sigmoid(x: f64) -> f64 { 1.0 / (1.0 + (-x).exp()) }
 
+/// What a net with one output a card multiplies it by to get points.
+priv const EDGE_SCALE: f64 = 26.0
+
 /// The edge in points that one card's outputs add up to.
 priv fn edge_of(o: [f64; 5], outs: u64, taken: f64) -> f64 {
+    if outs == 1 { return EDGE_SCALE * o[0] }
     // 0 is points to come over 26 with 4 outputs, and all the hand's hearts over 13 with 5.
     let mine = if outs == 5 { 13.0 * (o[0] + sigmoid(o[4])) } else { o[0] * 26.0 + taken * (1.0 - sigmoid(o[3])) }
     (26.0 - 4.0 * mine + 156.0 * sigmoid(o[2]) - 52.0 * sigmoid(o[3])) / 3.0
