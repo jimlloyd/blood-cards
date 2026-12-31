@@ -52,8 +52,8 @@ priv fn usage_text() -> str {
       --game hearts|spades         Game to simulate (default: hearts)
       --mode hand|match|contest    Single hands, full matches, or Hearts contest (default: hand)
       --contest swapped|both-ways  Contest format for --mode contest (default: swapped)
-      --candidate P                Candidate player: heuristic, random, lowest, noisy:N (N >= 1)
-      --baseline P                 Baseline player: heuristic, random, lowest, noisy:N (N >= 1)
+      --candidate P                Candidate player: heuristic, random, lowest, noisy:N, simulating:N (N >= 1)
+      --baseline P                 Baseline player: heuristic, random, lowest, noisy:N, simulating:N (N >= 1)
       --trials N                   Number of hands/matches/deals to simulate (default: 10000)
       --seed S                     64-bit master RNG seed (default: 42)
       --chunks C                   Parallel chunk count, 0 = 64 (default: 0)
@@ -62,6 +62,17 @@ priv fn usage_text() -> str {
       --deal-id <U128>             Unrank and inspect a single 128-bit deal ID
       -h, --help                   Show this help message
     """
+}
+
+priv fn parse_positive_param(s: str, name: str, raw: str) -> u64 fails { CliError } {
+    let n = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => fail CliError { msg: "invalid player '$s' (expected ${name}:N with N >= 1)" }
+        std.Overflow { .. } => fail CliError { msg: "player parameter overflow '$s'" }
+    }
+    if n == 0 {
+        fail CliError { msg: "invalid player '$s' (${name}:N requires N >= 1)" }
+    }
+    n
 }
 
 priv fn parse_player(s: str) -> cards.contest.Player fails { CliError } {
@@ -76,16 +87,14 @@ priv fn parse_player(s: str) -> cards.contest.Player fails { CliError } {
     }
     let parts = s.split(":")
     if parts.len() == 2 && parts[0] == "noisy" {
-        let n = std.num.parse_u64(parts[1]) catch {
-            std.Malformed { .. } => fail CliError { msg: "invalid player '$s' (expected noisy:N with N >= 1)" }
-            std.Overflow { .. } => fail CliError { msg: "player parameter overflow '$s'" }
-        }
-        if n == 0 {
-            fail CliError { msg: "invalid player '$s' (noisy:N requires N >= 1)" }
-        }
+        let n = parse_positive_param(s, "noisy", parts[1])?
         return .Noisy { one_in: n }
     }
-    fail CliError { msg: "invalid player '$s' (expected heuristic, random, lowest, or noisy:N)" }
+    if parts.len() == 2 && parts[0] == "simulating" {
+        let n = parse_positive_param(s, "simulating", parts[1])?
+        return .Simulating { worlds: n }
+    }
+    fail CliError { msg: "invalid player '$s' (expected heuristic, random, lowest, noisy:N, or simulating:N)" }
 }
 
 priv fn format_player(p: cards.contest.Player) -> str {
@@ -94,6 +103,7 @@ priv fn format_player(p: cards.contest.Player) -> str {
         .Random => "random"
         .Lowest => "lowest"
         .Noisy { one_in } => "noisy:${one_in}"
+        .Simulating { worlds } => "simulating:${worlds}"
     }
 }
 

@@ -1,0 +1,67 @@
+namespace cards.sim
+
+/// Chooses a legal Hearts card from `view` by rolling out `worlds` determinized worlds
+/// with the heuristic policy and maximizing average opponent points minus own points.
+///
+/// Plays every arrangement once in index order when the undetermined space has at most
+/// `worlds` arrangements; otherwise samples `worlds` arrangements uniformly. Falls back
+/// to `heuristic_play` when fewer than two cards are legal, `worlds == 0`, or no
+/// arrangement satisfies the view.
+pub fn simulated_play(
+    view: cards.hearts.HeartsView,
+    legal: cards.core.CardSet,
+    worlds: u64,
+    mut rng: cards.rng.Xoshiro256,
+) -> cards.core.Card {
+    if legal.len() < 2 || worlds == 0 {
+        return cards.hearts.heuristic_play(view, legal)
+    }
+
+    let space = view.undetermined_space()
+    let d_sub: u64 = space.count_u64()
+    if d_sub == 0 {
+        return cards.hearts.heuristic_play(view, legal)
+    }
+
+    let legal_cards: [u8; 52] = [0; 52]
+    let num_legal: u64 = 0
+    let scan = legal
+    while scan.pop_lowest() is .Some(c) {
+        legal_cards[num_legal] = c.index()
+        num_legal += 1
+    }
+
+    let exhaustive: bool = d_sub <= worlds
+    let count: u64 = if exhaustive { d_sub } else { worlds }
+    let me: u64 = view.seat.index()
+    let totals: [i64; 52] = [0; 52]
+
+    for w in 0..count {
+        let opp_hands: [cards.core.CardSet; 3] = if exhaustive {
+            space.unrank_u64_unchecked(w)
+        } else {
+            let (h, _) = space.sample(mut rng)
+            h
+        }
+        let world_base = view.world(opp_hands, mut rng)
+
+        for m_idx in 0..num_legal {
+            let card = cards.core.Card.from_index_unchecked(legal_cards[m_idx])
+            let sim_state = world_base.clone()
+            sim_state.apply_play_legal(card)
+            let scores = cards.hearts.play_hand_heuristic(mut sim_state)
+            let sum: i64 = scores[0].to_i64() + scores[1].to_i64() + scores[2].to_i64() + scores[3].to_i64()
+            totals[m_idx] += sum - 4 * scores[me].to_i64()
+        }
+    }
+
+    let best_card = cards.core.Card.from_index_unchecked(legal_cards[0])
+    let best_total: i64 = totals[0]
+    for m_idx in 1..num_legal {
+        if totals[m_idx] > best_total {
+            best_total = totals[m_idx]
+            best_card = cards.core.Card.from_index_unchecked(legal_cards[m_idx])
+        }
+    }
+    best_card
+}

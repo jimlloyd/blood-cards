@@ -1,0 +1,168 @@
+namespace cards.sim
+
+const PASSES: [cards.hearts.PassDirection; 4] = [.Hold, .Left, .Right, .Across]
+
+priv fn hand_at(
+    seed: u64,
+    trick_no: u8,
+    dir: cards.hearts.PassDirection,
+    rules: cards.hearts.HeartsRules,
+) -> cards.hearts.HeartsState {
+    let rng = cards.rng.Xoshiro256.from_seed(seed)
+    let st = cards.hearts.HeartsState.from_deal(cards.deal.Deal4.random_fast(mut rng), dir, rules)
+    if st.phase == .Passing {
+        st.apply_passes_legal([
+            cards.hearts.heuristic_pass(st.hands[0]),
+            cards.hearts.heuristic_pass(st.hands[1]),
+            cards.hearts.heuristic_pass(st.hands[2]),
+            cards.hearts.heuristic_pass(st.hands[3]),
+        ])
+    }
+    while st.trick_no < trick_no {
+        st.apply_play_legal(cards.hearts.random_play(st.legal_moves(), mut rng))
+    }
+    for _ in 0..seed % 4 {
+        st.apply_play_legal(cards.hearts.random_play(st.legal_moves(), mut rng))
+    }
+    st
+}
+
+/// The best card over `worlds`, the lowest on a tie: by the others' average less the player's own
+/// points, or by the player's own points alone.
+priv fn best_over(worlds: Vec<cards.hearts.HeartsState>, me: u64, own_only: bool) -> cards.core.Card {
+    let legal = worlds[0].legal_moves()
+    let best = cards.core.TWO_OF_CLUBS
+    let best_total: i64 = -1_000_000_000
+    for id in 0..52u8 {
+        let card = cards.core.Card.from_index_unchecked(id)
+        if !legal.contains(card) { continue }
+        let total: i64 = 0
+        for w in worlds {
+            let game = w.clone()
+            game.apply_play_legal(card)
+            let s = cards.hearts.play_hand_heuristic(mut game)
+            for seat in 0..4u64 {
+                if seat == me {
+                    total -= 3 * s[seat].to_i64()
+                } else if !own_only {
+                    total += s[seat].to_i64()
+                }
+            }
+        }
+        if total > best_total {
+            best = card
+            best_total = total
+        }
+    }
+    best
+}
+
+test "simulating: a world made from a view looks the same to its seat, and keeps the jack's winner" {
+    let rng = cards.rng.Xoshiro256.from_seed(81)
+    let jacks: u64 = 0
+    let voids: u64 = 0
+    let rules = cards.hearts.HeartsRules { jack_of_diamonds: true }
+    for dir in PASSES {
+        for seed in 0..40u64 {
+            let st = hand_at(seed, (seed % 12).to_u8(), dir, rules)
+            for seat in cards.core.ALL_SEATS {
+                let view = st.observation(seat)
+                let space = view.undetermined_space()
+                assert space.count_u64() == st.undetermined_space(seat).count_u64()
+                let (hands, _) = space.sample(mut rng)
+                let world = view.world(hands, mut rng)
+                assert world.observation(seat) == view
+                assert world.jack_diamond_winner == st.jack_diamond_winner
+                assert world.hands[seat.next().index()] == hands[0]
+                assert world.hands[seat.partner().index()] == hands[1]
+                assert world.hands[seat.prev().index()] == hands[2]
+                let others: [cards.core.Seat; 3] = [seat.next(), seat.partner(), seat.prev()]
+                for k in 0..3u64 {
+                    let shown = view.voids[others[k].index()]
+                    assert hands[k].is_subset_of(cards.trick.allowed_cards_from_voids(shown))
+                    if shown != 0 { voids += 1 }
+                }
+                if st.jack_diamond_winner < 4 { jacks += 1 }
+            }
+        }
+    }
+    assert jacks > 0
+    assert voids > 0
+}
+
+test "simulating: late in a hand it plays every arrangement once, and wants a moon" {
+    let checked: u64 = 0
+    let moons: u64 = 0
+    for seed in 0..600u64 {
+        let st = hand_at(seed, 10, .Hold, cards.hearts.HeartsRules.standard())
+        let me = st.current_seat()
+        let view = st.observation(me)
+        let space = view.undetermined_space()
+        let n = space.count_u64()
+        if st.legal_moves().len() < 2 { continue }
+        let worlds: Vec<cards.hearts.HeartsState> = []
+        for id in 0..n {
+            worlds.push(view.world(space.unrank_u64_unchecked(id), mut cards.rng.Xoshiro256.from_seed(id)))
+        }
+        let want = best_over(worlds, me.index(), false)
+        assert simulated_play(view, st.legal_moves(), n, mut cards.rng.Xoshiro256.from_seed(1)) == want
+        assert simulated_play(view, st.legal_moves(), n + 5, mut cards.rng.Xoshiro256.from_seed(2)) == want
+        checked += 1
+        if best_over(worlds, me.index(), true) != want { moons += 1 }
+    }
+    assert checked > 200
+    assert moons > 0
+}
+
+test "simulating: early in a hand every card meets the same sampled worlds" {
+    for seed in 0..60u64 {
+        let dir = PASSES[seed % 4]
+        let st = hand_at(seed, (seed % 6).to_u8(), dir, cards.hearts.HeartsRules.standard())
+        if st.legal_moves().len() < 2 { continue }
+        let me = st.current_seat()
+        let view = st.observation(me)
+        let space = view.undetermined_space()
+        assert space.count_u64() > 7
+        let rng = cards.rng.Xoshiro256.from_seed(seed + 500)
+        let worlds: Vec<cards.hearts.HeartsState> = []
+        for _ in 0..7u64 {
+            let (hands, _) = space.sample(mut rng)
+            worlds.push(view.world(hands, mut rng))
+        }
+        let card = simulated_play(view, st.legal_moves(), 7, mut cards.rng.Xoshiro256.from_seed(seed + 500))
+        assert card == best_over(worlds, me.index(), false)
+    }
+}
+
+test "simulating: with no worlds, or one legal card, it answers as the heuristic does" {
+    let single: u64 = 0
+    for seed in 0..80u64 {
+        let st = hand_at(seed, 8, .Hold, cards.hearts.HeartsRules.standard())
+        let view = st.observation(st.current_seat())
+        let legal = st.legal_moves()
+        let want = cards.hearts.heuristic_play(view, legal)
+        assert simulated_play(view, legal, 0, mut cards.rng.Xoshiro256.from_seed(seed)) == want
+        if legal.len() == 1 {
+            assert simulated_play(view, legal, 9, mut cards.rng.Xoshiro256.from_seed(seed)) == want
+            single += 1
+        }
+    }
+    assert single > 0
+}
+
+test "simulating: with no possible arrangement, it answers as the heuristic does" {
+    let differs: u64 = 0
+    for seed in 0..80u64 {
+        let st = hand_at(seed, 4, .Hold, cards.hearts.HeartsRules.standard())
+        let view = st.observation(st.current_seat())
+        let legal = st.legal_moves()
+        for seat in cards.core.ALL_SEATS {
+            if seat != view.seat { view.hand_sizes[seat.index()] = 0 }
+        }
+        assert view.undetermined_space().count_u64() == 0
+        let want = cards.hearts.heuristic_play(view, legal)
+        assert simulated_play(view, legal, 9, mut cards.rng.Xoshiro256.from_seed(seed)) == want
+        if legal.lowest() is .Some(low) && low != want { differs += 1 }
+    }
+    assert differs > 0
+}

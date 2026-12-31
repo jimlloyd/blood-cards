@@ -307,29 +307,26 @@ pub fn HeartsState.observation(state: HeartsState, seat: cards.core.Seat) -> Hea
     }
 }
 
-/// Builds the exact mid-game `UndeterminedSpace` from `seat`'s perspective.
+/// Builds the exact mid-game `UndeterminedSpace` from `view`.
 ///
-/// Opponents are ordered clockwise from `seat`: `[seat.next(), seat.partner(), seat.prev()]`.
+/// Opponents are ordered clockwise from `view.seat`: `[seat.next(), seat.partner(), seat.prev()]`.
 /// Incorporates all hard logical constraints:
-/// 1. Played cards and `seat`'s own hand.
-/// 2. Known unplayed cards passed by `seat` to `pass_dir.recipient(seat)`.
+/// 1. Played cards and `view.seat`'s own hand.
+/// 2. Known unplayed cards passed by `view.seat` to `pass_dir.recipient(seat)`.
 /// 3. Opponent remaining hand sizes.
 /// 4. Follow-suit voids and forced-Hearts-lead voids.
 /// 5. Trick-1 penalty-only discard deductions (restricting that opponent to Hearts + QS).
-pub fn HeartsState.undetermined_space(
-    state: HeartsState,
-    seat: cards.core.Seat,
-) -> cards.deal.UndeterminedSpace {
+pub fn HeartsView.undetermined_space(view: HeartsView) -> cards.deal.UndeterminedSpace {
+    let seat = view.seat
     let opps: [cards.core.Seat; 3] = [seat.next(), seat.partner(), seat.prev()]
     let empty = cards.core.CardSet.empty()
     let fixed: [cards.core.CardSet; 3] = [empty; 3]
     let hand_sizes: [u8; 3] = [0; 3]
     let allowed: [cards.core.CardSet; 3] = [empty; 3]
 
-    // Known unplayed cards that `seat` passed to their pass recipient
-    if state.pass_dir != .Hold {
-        let recip = state.pass_dir.recipient(seat)
-        let unplayed_passed = state.passed_out[seat.index()].difference(state.played)
+    if view.pass_dir != .Hold {
+        let recip = view.pass_dir.recipient(seat)
+        let unplayed_passed = view.passed_by_me.difference(view.played)
         for k in 0..3u64 {
             if opps[k] == recip {
                 fixed[k] = unplayed_passed
@@ -338,25 +335,95 @@ pub fn HeartsState.undetermined_space(
     }
 
     let all_fixed = fixed[0].union(fixed[1]).union(fixed[2])
-    let my_hand = state.hands[seat.index()]
     let undetermined = cards.core.CardSet.full_deck()
-        .difference(state.played)
-        .difference(my_hand)
+        .difference(view.played)
+        .difference(view.hand)
         .difference(all_fixed)
 
     let penalty = penalty_cards_set()
     for k in 0..3u64 {
         let opp = opps[k]
         let o_idx = opp.index()
-        hand_sizes[k] = state.hands[o_idx].len()
-        let mask = cards.trick.allowed_cards_from_voids(state.voids[o_idx])
-        if (state.penalty_only_trick1 & (1u8 << opp.to_u8())) != 0 {
+        hand_sizes[k] = view.hand_sizes[o_idx]
+        let mask = cards.trick.allowed_cards_from_voids(view.voids[o_idx])
+        if (view.penalty_only_trick1 & (1u8 << opp.to_u8())) != 0 {
             mask = mask.intersect(penalty)
         }
         allowed[k] = mask
     }
 
     cards.deal.UndeterminedSpace.build(undetermined, fixed, hand_sizes, allowed)
+}
+
+/// Constructs a complete `HeartsState` consistent with `view` using `opp_hands`
+/// (in clockwise order `[view.seat.next(), view.seat.partner(), view.seat.prev()]`).
+///
+/// When a pass has already taken place, keeps the cards `view.seat` passed and received and
+/// redraws the other two passes uniformly from each receiver's 13 post-pass cards.
+pub fn HeartsView.world(
+    view: HeartsView,
+    opp_hands: [cards.core.CardSet; 3],
+    mut rng: cards.rng.Xoshiro256,
+) -> HeartsState {
+    let seat = view.seat
+    let empty = cards.core.CardSet.empty()
+    let hands: [cards.core.CardSet; 4] = [empty; 4]
+    hands[seat.index()] = view.hand
+    hands[seat.next().index()] = opp_hands[0]
+    hands[seat.partner().index()] = opp_hands[1]
+    hands[seat.prev().index()] = opp_hands[2]
+
+    let passed_out: [cards.core.CardSet; 4] = [empty; 4]
+    if view.pass_dir != .Hold {
+        let sender_to_me = pass_sender(view.pass_dir, seat)
+        passed_out[seat.index()] = view.passed_by_me
+        passed_out[sender_to_me.index()] = view.passed_to_me
+        if view.phase != .Passing {
+            for s in cards.core.ALL_SEATS {
+                if s != seat && s != sender_to_me {
+                    let recip = view.pass_dir.recipient(s)
+                    let r_idx = recip.index()
+                    let pool = hands[r_idx].union(view.played_by[r_idx])
+                    passed_out[s.index()] = random_pass(pool, mut rng)
+                }
+            }
+        }
+    }
+
+    let jack_diamond_winner: u8 = 4
+    for s in cards.core.ALL_SEATS {
+        if view.taken_by[s.index()].contains(cards.core.JACK_OF_DIAMONDS) {
+            jack_diamond_winner = s.to_u8()
+        }
+    }
+
+    HeartsState {
+        hands,
+        played: view.played,
+        played_by: view.played_by,
+        taken_by: view.taken_by,
+        voids: view.voids,
+        penalty_only_trick1: view.penalty_only_trick1,
+        passed_out,
+        trick: view.trick,
+        points_taken: view.points_taken,
+        jack_diamond_winner,
+        phase: view.phase,
+        trick_no: view.trick_no,
+        hearts_broken: view.hearts_broken,
+        pass_dir: view.pass_dir,
+        rules: view.rules,
+    }
+}
+
+/// Builds the exact mid-game `UndeterminedSpace` from `seat`'s perspective.
+///
+/// Opponents are ordered clockwise from `seat`: `[seat.next(), seat.partner(), seat.prev()]`.
+pub fn HeartsState.undetermined_space(
+    state: HeartsState,
+    seat: cards.core.Seat,
+) -> cards.deal.UndeterminedSpace {
+    state.observation(seat).undetermined_space()
 }
 
 /// Returns a cloned `HeartsState` with the 3 opponents' hands replaced by `opp_hands`
@@ -370,22 +437,7 @@ pub fn HeartsState.with_opponent_hands(
     opp_hands: [cards.core.CardSet; 3],
     mut rng: cards.rng.Xoshiro256,
 ) -> HeartsState {
-    let next = state.clone()
-    next.hands[seat.next().index()] = opp_hands[0]
-    next.hands[seat.partner().index()] = opp_hands[1]
-    next.hands[seat.prev().index()] = opp_hands[2]
-    if state.pass_dir != .Hold && state.phase != .Passing {
-        let sender_to_me = pass_sender(state.pass_dir, seat)
-        for s in cards.core.ALL_SEATS {
-            if s != seat && s != sender_to_me {
-                let recip = state.pass_dir.recipient(s)
-                let r_idx = recip.index()
-                let pool = next.hands[r_idx].union(next.played_by[r_idx])
-                next.passed_out[s.index()] = random_pass(pool, mut rng)
-            }
-        }
-    }
-    next
+    state.observation(seat).world(opp_hands, mut rng)
 }
 
 /// Multi-hand 4-player Hearts match state (plays until a seat reaches `rules.target_score`).
