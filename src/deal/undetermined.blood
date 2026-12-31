@@ -206,6 +206,128 @@ pub fn UndeterminedSpace.is_empty(space: UndeterminedSpace) -> bool {
     space.total == 0
 }
 
+priv fn fill_holder_group(
+    mut out: [[u64; 3]; 52],
+    set: cards.core.CardSet,
+    row: [u64; 3],
+) {
+    let scan = set
+    while scan.pop_lowest() is .Some(c) {
+        out[c.index_u64()] = row
+    }
+}
+
+/// Returns for each card the exact number of valid arrangements giving it to each opponent.
+pub fn UndeterminedSpace.holder_counts(space: UndeterminedSpace) -> [[u64; 3]; 52] {
+    let out: [[u64; 3]; 52] = [[0; 3]; 52]
+    let total: u64 = space.total
+    if total == 0 {
+        return out
+    }
+
+    fill_holder_group(mut out, space.eff_fixed[0], [total, 0, 0])
+    fill_holder_group(mut out, space.eff_fixed[1], [0, total, 0])
+    fill_holder_group(mut out, space.eff_fixed[2], [0, 0, total])
+
+    let n0: u64 = space.n0.to_u64()
+    let n1: u64 = space.n1.to_u64()
+    let len_ab: u64 = space.u_ab.len().to_u64()
+    let len_ac: u64 = space.u_ac.len().to_u64()
+    let len_bc: u64 = space.u_bc.len().to_u64()
+    let len_abc: u64 = space.u_abc.len().to_u64()
+
+    let fwd1: [u64; 196] = [0; 196]
+    let ab0: u64 = 0
+    let max_a0: u64 = min_u64(len_ab, n0)
+    for a in 0..(max_a0 + 1) {
+        let b: u64 = len_ab - a
+        if b <= n1 {
+            let idx: u64 = dp_idx(n0 - a, n1 - b)
+            let tail: u64 = space.dp1[idx]
+            if tail > 0 {
+                fwd1[idx] += binom(len_ab, a)
+                if len_ab > 0 && a > 0 {
+                    ab0 += binom(len_ab - 1, a - 1) * tail
+                }
+            }
+        }
+    }
+    if len_ab > 0 {
+        fill_holder_group(mut out, space.u_ab, [ab0, total - ab0, 0])
+    }
+
+    let fwd2: [u64; 196] = [0; 196]
+    let ac0: u64 = 0
+    for r0 in 0..(n0 + 1) {
+        for r1 in 0..(n1 + 1) {
+            let f: u64 = fwd1[dp_idx(r0, r1)]
+            if f == 0 {
+                continue
+            }
+            let max_a: u64 = min_u64(len_ac, r0)
+            for a in 0..(max_a + 1) {
+                let next_idx: u64 = dp_idx(r0 - a, r1)
+                let tail: u64 = space.dp2[next_idx]
+                if tail > 0 {
+                    fwd2[next_idx] += f * binom(len_ac, a)
+                    if len_ac > 0 && a > 0 {
+                        ac0 += f * binom(len_ac - 1, a - 1) * tail
+                    }
+                }
+            }
+        }
+    }
+    if len_ac > 0 {
+        fill_holder_group(mut out, space.u_ac, [ac0, 0, total - ac0])
+    }
+
+    let fwd3: [u64; 196] = [0; 196]
+    let bc1: u64 = 0
+    for r0 in 0..(n0 + 1) {
+        for r1 in 0..(n1 + 1) {
+            let f: u64 = fwd2[dp_idx(r0, r1)]
+            if f == 0 {
+                continue
+            }
+            let max_b: u64 = min_u64(len_bc, r1)
+            for b in 0..(max_b + 1) {
+                let tail: u64 = dp3_val(len_abc, r0, r1 - b)
+                if tail > 0 {
+                    fwd3[dp_idx(r0, r1 - b)] += f * binom(len_bc, b)
+                    if len_bc > 0 && b > 0 {
+                        bc1 += f * binom(len_bc - 1, b - 1) * tail
+                    }
+                }
+            }
+        }
+    }
+    if len_bc > 0 {
+        fill_holder_group(mut out, space.u_bc, [0, bc1, total - bc1])
+    }
+
+    if len_abc > 0 {
+        let abc0: u64 = 0
+        let abc1: u64 = 0
+        for r0 in 0..(n0 + 1) {
+            for r1 in 0..(n1 + 1) {
+                let f: u64 = fwd3[dp_idx(r0, r1)]
+                if f == 0 {
+                    continue
+                }
+                if r0 > 0 {
+                    abc0 += f * dp3_val(len_abc - 1, r0 - 1, r1)
+                }
+                if r1 > 0 {
+                    abc1 += f * dp3_val(len_abc - 1, r0, r1 - 1)
+                }
+            }
+        }
+        fill_holder_group(mut out, space.u_abc, [abc0, abc1, total - abc0 - abc1])
+    }
+
+    out
+}
+
 /// Unranks `id` in `0..space.count()` into the 3 opponents' complete remaining hands
 /// (including fixed and forced cards). Exact bijection with `UndeterminedSpace.rank`.
 pub fn UndeterminedSpace.unrank(

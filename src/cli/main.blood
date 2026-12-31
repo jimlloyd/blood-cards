@@ -17,6 +17,7 @@ priv enum SimMode {
     Hand
     Match
     Contest
+    Data
 }
 
 @repr(u8)
@@ -32,13 +33,29 @@ priv struct CliOpts {
     contest: ContestKind = .Swapped
     candidate: Option<cards.contest.Player> = .None
     baseline: Option<cards.contest.Player> = .None
+    out_prefix: Option<str> = .None
     trials: u64 = 10_000
+    first_deal: u64 = 0
     seed: u64 = 42
+    worlds: u64 = 100
+    passing: cards.data.Passing = .None
+    playout: cards.sim.PolicyKind = .Heuristic
     chunks: u64 = 0
     policy: cards.sim.PolicyKind = .Heuristic
     deal_mode: cards.sim.DealMode = .IndexedU128
     deal_id: Option<uint.U128> = .None
     show_help: bool = false
+}
+
+priv fn data_config(opts: CliOpts) -> cards.data.DataConfig {
+    cards.data.DataConfig {
+        seed: opts.seed,
+        first_deal: opts.first_deal,
+        deals: opts.trials,
+        worlds: opts.worlds,
+        passing: opts.passing,
+        playout: opts.playout,
+    }
 }
 
 priv fn usage_text() -> str {
@@ -49,18 +66,23 @@ priv fn usage_text() -> str {
       blood run -- [OPTIONS]
 
     Options:
-      --game hearts|spades         Game to simulate (default: hearts)
-      --mode hand|match|contest    Single hands, full matches, or Hearts contest (default: hand)
-      --contest swapped|both-ways  Contest format for --mode contest (default: swapped)
-      --candidate P                Candidate player: heuristic, random, lowest, noisy:N, simulating:N (N >= 1)
-      --baseline P                 Baseline player: heuristic, random, lowest, noisy:N, simulating:N (N >= 1)
-      --trials N                   Number of hands/matches/deals to simulate (default: 10000)
-      --seed S                     64-bit master RNG seed (default: 42)
-      --chunks C                   Parallel chunk count, 0 = 64 (default: 0)
-      --policy random|heuristic    Player policy (default: heuristic)
-      --deal-mode indexed|fast     U128 indexed unrank or Fisher-Yates (default: indexed)
-      --deal-id <U128>             Unrank and inspect a single 128-bit deal ID
-      -h, --help                   Show this help message
+      --game hearts|spades           Game to simulate (default: hearts)
+      --mode hand|match|contest|data Single hands, full matches, Hearts contest, or training data (default: hand)
+      --contest swapped|both-ways    Contest format for --mode contest (default: swapped)
+      --candidate P                  Candidate player: heuristic, random, lowest, noisy:N, simulating:N (N >= 1)
+      --baseline P                   Baseline player: heuristic, random, lowest, noisy:N, simulating:N (N >= 1)
+      --out PREFIX                   Output prefix for --mode data (writes PREFIX.facts/input.safetensors)
+      --trials N                     Number of hands/matches/deals to simulate (default: 10000)
+      --first-deal K                 First deal number for --mode data (default: 0)
+      --seed S                       64-bit master RNG seed (default: 42)
+      --worlds W                     Simulated worlds per decision for --mode data, 1..65535 (default: 100)
+      --passing none|rotate          Passing mode for --mode data (default: none)
+      --playout heuristic|random     Playout policy for --mode data (default: heuristic)
+      --chunks C                     Parallel chunk count, 0 = 64 (default: 0)
+      --policy random|heuristic      Player policy (default: heuristic)
+      --deal-mode indexed|fast       U128 indexed unrank or Fisher-Yates (default: indexed)
+      --deal-id <U128>               Unrank and inspect a single 128-bit deal ID
+      -h, --help                     Show this help message
     """
 }
 
@@ -144,8 +166,10 @@ priv fn parse_args(args: Vec<str>) -> CliOpts fails { CliError } {
                 opts.mode = .Match
             } else if val == "contest" {
                 opts.mode = .Contest
+            } else if val == "data" {
+                opts.mode = .Data
             } else {
-                fail CliError { msg: "invalid --mode '$val' (expected hand, match, or contest)" }
+                fail CliError { msg: "invalid --mode '$val' (expected hand, match, contest, or data)" }
             }
         } else if a == "--contest" {
             if val == "swapped" {
@@ -159,15 +183,46 @@ priv fn parse_args(args: Vec<str>) -> CliOpts fails { CliError } {
             opts.candidate = .Some(parse_player(val)?)
         } else if a == "--baseline" {
             opts.baseline = .Some(parse_player(val)?)
+        } else if a == "--out" {
+            if val.len() == 0 {
+                fail CliError { msg: "invalid --out (must not be empty)" }
+            }
+            opts.out_prefix = .Some(val.clone())
         } else if a == "--trials" {
             opts.trials = std.num.parse_u64(val) catch {
                 std.Malformed { .. } => fail CliError { msg: "invalid --trials '$val'" }
                 std.Overflow { .. } => fail CliError { msg: "--trials overflow '$val'" }
             }
+        } else if a == "--first-deal" {
+            opts.first_deal = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => fail CliError { msg: "invalid --first-deal '$val'" }
+                std.Overflow { .. } => fail CliError { msg: "--first-deal overflow '$val'" }
+            }
         } else if a == "--seed" {
             opts.seed = std.num.parse_u64(val) catch {
                 std.Malformed { .. } => fail CliError { msg: "invalid --seed '$val'" }
                 std.Overflow { .. } => fail CliError { msg: "--seed overflow '$val'" }
+            }
+        } else if a == "--worlds" {
+            opts.worlds = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => fail CliError { msg: "invalid --worlds '$val'" }
+                std.Overflow { .. } => fail CliError { msg: "--worlds overflow '$val'" }
+            }
+        } else if a == "--passing" {
+            if val == "none" {
+                opts.passing = .None
+            } else if val == "rotate" {
+                opts.passing = .Rotate
+            } else {
+                fail CliError { msg: "invalid --passing '$val' (expected none or rotate)" }
+            }
+        } else if a == "--playout" {
+            if val == "heuristic" {
+                opts.playout = .Heuristic
+            } else if val == "random" {
+                opts.playout = .Random
+            } else {
+                fail CliError { msg: "invalid --playout '$val' (expected heuristic or random)" }
             }
         } else if a == "--chunks" {
             opts.chunks = std.num.parse_u64(val) catch {
@@ -210,6 +265,17 @@ priv fn parse_args(args: Vec<str>) -> CliOpts fails { CliError } {
         }
         if opts.baseline is .None {
             fail CliError { msg: "missing --baseline for --mode contest" }
+        }
+    }
+    if opts.mode == .Data {
+        if opts.game != .Hearts {
+            fail CliError { msg: "--mode data is only supported for --game hearts" }
+        }
+        if opts.out_prefix is .None {
+            fail CliError { msg: "missing --out for --mode data" }
+        }
+        data_config(opts).check() catch {
+            cards.data.BadConfig { msg } => fail CliError { msg }
         }
     }
     opts
@@ -283,7 +349,31 @@ priv fn run_contest(
     0
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_data(
+    cfg: cards.data.DataConfig,
+    prefix: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let facts_path = "${prefix}.facts.safetensors"
+    let input_path = "${prefix}.input.safetensors"
+    let t0 = std.perf.now_ns()
+    let rows = cards.data.write_data(cfg, facts_path, input_path) catch {
+        cards.data.BadConfig { msg } => {
+            std.sys.Stdio.eprintln("cards: $msg")
+            return 2
+        }
+        std.sys.IoError { kind, path } => {
+            let why = kind.message()
+            let at = if path.is_empty() { "$facts_path or $input_path" } else { path }
+            std.sys.Stdio.eprintln("cards: can't write $at: $why")
+            return 1
+        }
+    }
+    let elapsed_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    std.sys.Stdio.write_out("Saved ${rows} decisions from ${cfg.deals} deals to ${facts_path} and ${input_path} (${elapsed_ms} ms)\n")?
+    0
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
     let opts = parse_args(args) catch {
         CliError { msg } => {
@@ -320,6 +410,14 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fa
             }
         }
         std.sys.Stdio.eprintln("cards: missing --candidate or --baseline for --mode contest")
+        return 2
+    }
+
+    if opts.mode == .Data {
+        if opts.out_prefix is .Some(prefix) {
+            return run_data(data_config(opts), prefix)?
+        }
+        std.sys.Stdio.eprintln("cards: missing --out for --mode data")
         return 2
     }
 

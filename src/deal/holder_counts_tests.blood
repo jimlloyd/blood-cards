@@ -1,0 +1,21 @@
+namespace cards.deal
+
+test "holder counts: a whole deal unseen, and an impossible one" {
+    let full = cards.core.CardSet.full_deck()
+    let empty = cards.core.CardSet.empty()
+    let known = cards.core.CardSet.singleton(cards.core.QUEEN_OF_SPADES)
+    let pool = full.difference(cards.core.CardSet.of_suit(.Diamonds)).difference(known)
+    let space = UndeterminedSpace.build(pool, [empty, known, empty], [13, 13, 13], [full.difference(cards.core.CardSet.of_suit(.Hearts)), full, full])
+    let total = space.count_u64()
+    let counts = space.holder_counts()
+    let held: [u64; 3] = [0; 3]
+    for id in 0..52u64 {
+        for k in 0..3u64 { held[k] += counts[id][k] }
+        let mine = id / 13 == 1
+        assert counts[id][0] + counts[id][1] + counts[id][2] == (if mine { 0 } else { total })
+    }
+    assert held == [13 * total, 13 * total, 13 * total]
+    assert counts[cards.core.QUEEN_OF_SPADES.index_u64()] == [0, total, 0]
+    let none = UndeterminedSpace.build(pool, [empty; 3], [13, 13, 13], [full; 3])
+    assert none.holder_counts() == [[0; 3]; 52]
+}

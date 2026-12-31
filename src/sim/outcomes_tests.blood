@@ -1,0 +1,125 @@
+namespace cards.sim
+
+/// The worlds a decision should be simulated in, and each one's luck if the playout has any.
+priv fn worlds_for(view: cards.hearts.HeartsView, n: u64, playout: PolicyKind, mut rng: cards.rng.Xoshiro256) -> (Vec<cards.hearts.HeartsState>, Vec<u64>) {
+    let space = view.undetermined_space()
+    let total = space.count_u64()
+    let worlds: Vec<cards.hearts.HeartsState> = []
+    let luck: Vec<u64> = []
+    if playout == .Heuristic && total <= n {
+        for id in 0..total { worlds.push(view.world(space.unrank_u64_unchecked(id), mut rng)) }
+        return (worlds, luck)
+    }
+    for _ in 0..n {
+        let (hands, _) = space.sample(mut rng)
+        worlds.push(view.world(hands, mut rng))
+        if playout == .Random { luck.push(rng.next_u64()) }
+    }
+    (worlds, luck)
+}
+
+/// The counts, told from the final scores.
+priv fn counts_over(worlds: Vec<cards.hearts.HeartsState>, luck: Vec<u64>, me: cards.core.Seat) -> [[u64; 30]; 13] {
+    let out: [[u64; 30]; 13] = [[0; 30]; 13]
+    let scan = worlds[0].legal_moves()
+    let row: u64 = 0
+    while scan.pop_lowest() is .Some(card) {
+        for i in 0..worlds.len() {
+            let game = worlds[i].clone()
+            game.apply_play_legal(card)
+            let s = if luck.is_empty() {
+                cards.hearts.play_hand_heuristic(mut game)
+            } else {
+                cards.hearts.play_hand_random(mut game, mut cards.rng.Xoshiro256.from_seed(luck[i]))
+            }
+            if game.taken_by[me.index()].contains(card) { out[row][28] += 1 }
+            if game.taken_by[me.index()].contains(cards.core.QUEEN_OF_SPADES) { out[row][29] += 1 }
+            let mine: u64 = s[me.index()].to_u64()
+            let moon = s[0] + s[1] + s[2] + s[3] == 78
+            out[row][if !moon { mine } else if mine == 0 { 26 } else { 27 }] += 1
+        }
+        row += 1
+    }
+    out
+}
+
+/// The best card by the counts alone.
+priv fn best_by_counts(counts: [[u64; 30]; 13], legal: cards.core.CardSet) -> cards.core.Card {
+    let scan = legal
+    let best = cards.core.TWO_OF_CLUBS
+    let best_total: i64 = -1_000_000_000
+    let row: u64 = 0
+    while scan.pop_lowest() is .Some(card) {
+        let total: i64 = 78 * counts[row][26].to_i64() - 26 * counts[row][27].to_i64()
+        for p in 0..26u64 { total += (26 - 4 * p.to_i64()) * counts[row][p].to_i64() }
+        if total > best_total {
+            best = card
+            best_total = total
+        }
+        row += 1
+    }
+    best
+}
+
+test "outcomes: worlds are counted by points, moons and tricks" {
+    let seen: [u64; 30] = [0; 30]
+    let few: u64 = 0
+    let differ: u64 = 0
+    for seed in 0..300u64 {
+        let st = hand_at(seed, (seed % 12).to_u8(), PASSES[seed % 4], cards.hearts.HeartsRules.standard())
+        let legal = st.legal_moves()
+        if legal.len() < 2 { continue }
+        let me = st.current_seat()
+        let view = st.observation(me)
+        if view.undetermined_space().count_u64() < 20 { few += 1 }
+        let before: [[u64; 30]; 13] = [[0; 30]; 13]
+        for playout in [PolicyKind.Heuristic, PolicyKind.Random] {
+            let rng = cards.rng.Xoshiro256.from_seed(seed + 900)
+            let (worlds, luck) = worlds_for(view, 20, playout, mut rng)
+            let want = counts_over(worlds, luck, me)
+            let used = cards.rng.Xoshiro256.from_seed(seed + 900)
+            let got = simulated_outcomes(view, legal, 20, playout, mut used)
+            assert got.worlds == worlds.len()
+            assert got.counts == want
+            assert used == rng
+            assert got.best(legal) == best_by_counts(want, legal)
+            if playout == .Heuristic {
+                let best = best_over(worlds, me.index(), false)
+                assert got.best(legal) == best
+                assert simulated_play(view, legal, 20, mut cards.rng.Xoshiro256.from_seed(seed + 900)) == best
+            } else if want != before { differ += 1 }
+            before = want
+            for row in want { for col in 0..30u64 { seen[col] += row[col] } }
+        }
+    }
+    assert few > 5 && differ > 100
+    assert seen[0] > 0 && seen[13] > 0 && seen[26] > 0 && seen[27] > 0 && seen[28] > 0 && seen[29] > 0
+}
+
+test "outcomes: the player still scores by the rules it is given" {
+    let odd: u64 = 0
+    let rules = cards.hearts.HeartsRules { jack_of_diamonds: true, moon_scoring: .SubtractFromShooter }
+    for seed in 0..120u64 {
+        let st = hand_at(seed, (seed % 6).to_u8(), PASSES[seed % 4], rules)
+        let legal = st.legal_moves()
+        if legal.len() < 2 { continue }
+        let me = st.current_seat()
+        let view = st.observation(me)
+        let (worlds, _) = worlds_for(view, 6, .Heuristic, mut cards.rng.Xoshiro256.from_seed(seed))
+        let want = best_over(worlds, me.index(), false)
+        assert simulated_play(view, legal, 6, mut cards.rng.Xoshiro256.from_seed(seed)) == want
+        let got = simulated_outcomes(view, legal, 6, .Heuristic, mut cards.rng.Xoshiro256.from_seed(seed))
+        if best_by_counts(got.counts, legal) != want { odd += 1 }
+    }
+    assert odd > 0
+}
+
+test "outcomes: more simulations than 16 bits can count" {
+    let st = hand_at(133, 8, .Hold, cards.hearts.HeartsRules.standard())
+    let view = st.observation(st.current_seat())
+    let legal = st.legal_moves()
+    assert legal.len() >= 2
+    assert view.undetermined_space().count_u64() > 66_000
+    let got = simulated_outcomes(view, legal, 66_000, .Heuristic, mut cards.rng.Xoshiro256.from_seed(1))
+    assert got.counts[0][0] == 66_000
+}

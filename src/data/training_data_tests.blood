@@ -1,0 +1,168 @@
+namespace cards.data
+
+const NAMES: [str; 10] = ["counts", "deal", "seat", "leader", "hand", "passed", "received", "pass_dir", "legal", "plays"]
+const TYPES: [str; 10] = ["U16", "U32", "U8", "U8", "U8", "U8", "U8", "U8", "U8", "U8"]
+const SHAPES: [str; 10] = [",13,30", "", "", "", ",13", ",3", ",3", "", ",13", ",52"]
+const WIDTHS: [u64; 10] = [780, 4, 1, 1, 13, 3, 3, 1, 13, 52]
+const MODES: [(Passing, cards.sim.PolicyKind); 4] = [
+    (.None, .Heuristic), (.Rotate, .Heuristic), (.None, .Random), (.Rotate, .Random),
+]
+
+test "data: a deal's decisions, against a replay from its own stream" {
+    let picks: [u64; 6] = [0; 6]
+    let dirs: [cards.hearts.PassDirection; 4] = [.Left, .Right, .Across, .Hold]
+    let giver: [u64; 3] = [3, 1, 2]
+    for (passing, playout) in MODES {
+        let plain = playout == .Random
+        for deal_no in 40..56u64 {
+            let got = play_deal(DataConfig { seed: 31, worlds: 6, passing, playout }, deal_no)
+            let at: u64 = 0
+            let rng = cards.rng.Xoshiro256.from_stream(31, 4_294_967_296 + deal_no)
+            let dealt = cards.deal.Deal4.random_fast(mut rng)
+            let turn: u64 = if passing == .None { 3 } else { deal_no % 4 }
+            let st = cards.hearts.HeartsState.from_deal(dealt, dirs[turn], cards.hearts.HeartsRules.standard())
+            let out: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
+            let into: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
+            if turn < 3 {
+                for s in 0..4u64 {
+                    out[s] = if plain { cards.hearts.random_pass(dealt.hands[s], mut rng) } else { cards.hearts.heuristic_pass(dealt.hands[s]) }
+                }
+                for s in 0..4u64 { into[s] = out[(s + giver[turn]) % 4] }
+                st.apply_passes_legal(out)
+            }
+            let leader = st.current_seat()
+            let plays = cards.core.CardList.new()
+            while !st.is_hand_over() {
+                let seat = st.current_seat()
+                let s = seat.index()
+                let legal = st.legal_moves()
+                let how = rng.below_u64(10)
+                let card = cards.hearts.heuristic_play(st.observation(seat), legal)
+                if legal.len() > 1 {
+                    let d = got[at]
+                    at += 1
+                    assert d.deal == deal_no && d.leader == leader && d.plays == plays
+                    assert d.view == st.observation(seat) && d.legal == legal
+                    assert d.hand == dealt.hands[s].difference(out[s]).union(into[s])
+                    assert d.view.passed_by_me == out[s] && d.view.passed_to_me == into[s]
+                    let found = cards.sim.simulated_outcomes(st.observation(seat), legal, 6, playout, mut rng)
+                    for n in 0..390u64 { assert d.counts[n / 30][n % 30].to_u64() == found.counts[n / 30][n % 30] }
+                    if how > 4 { card = found.best(legal) }
+                    picks[(if plain { 3 } else { 0 }) + (if how == 0 { 0 } else if how < 5 { 1 } else { 2 })] += 1
+                }
+                if how == 0 || (plain && how < 5) { card = cards.hearts.random_play(legal, mut rng) }
+                plays.push(card)?
+                st.apply_play_legal(card)
+            }
+            assert at == got.len()
+        }
+    }
+    for i in 0..2u64 { assert picks[3 * i] > 50 && picks[3 * i + 1] > 200 && picks[3 * i + 2] > 300 }
+}
+
+priv fn header_of(file: Vec<u8>) -> std.json.Value fails { std.json.Bad } {
+    let size: u64 = 0
+    for i in 0..8u64 { size += file[i].to_u64() << (8 * i) }
+    assert size % 8 == 0 && file[8] == '{'
+    std.json.Value.parse_bytes(file[8..8 + size])?
+}
+
+/// Each tensor of a facts file, after checking its type, shape and place.
+priv fn tensors(file: Vec<u8>, rows: u64) -> Vec<Vec<u8>> fails { std.json.Bad, std.NotFound } {
+    let head = header_of(file)?
+    assert head.len() == 11
+    let base = file.len() - rows * 871
+    let from: u64 = 0
+    let out: Vec<Vec<u8>> = []
+    for i in 0..10u64 {
+        let end = from + WIDTHS[i] * rows
+        assert head.get(NAMES[i])?.encode() == "{\"dtype\":\"${TYPES[i]}\",\"shape\":[${rows}${SHAPES[i]}],\"data_offsets\":[${from},${end}]}"
+        out.push(file.slice(base + from, base + end))
+        from = end
+    }
+    out
+}
+
+priv fn push_padded(mut to: Vec<u8>, set: cards.core.CardSet, width: u8) {
+    for k in 0..width { to.push(if set.nth_card(k) is .Some(c) { c.index() } else { 255 }) }
+}
+
+test "data: both files hold what the decisions say, and follow the safetensors rules" {
+    for (passing, playout) in [MODES[1], MODES[2]] {
+        let cfg = DataConfig { seed: 34, first_deal: 4_294_967_292, deals: 4, worlds: 300, passing, playout }
+        let want: Vec<Vec<u8>> = [Vec.new<u8>() for _ in 0..10u64]
+        let want_x: Vec<u8> = []
+        let rows: u64 = 0
+        for deal_no in cfg.first_deal..cfg.first_deal + 4 {
+            for d in play_deal(cfg, deal_no) {
+                for row in d.counts { for n in row { want[0].push_u16_le(n) } }
+                want[1].push_u32_le(deal_no.to_u32())
+                want[2].push(d.view.seat.to_u8())
+                want[3].push(d.leader.to_u8())
+                push_padded(mut want[4], d.hand, 13)
+                push_padded(mut want[5], d.view.passed_by_me, 3)
+                push_padded(mut want[6], d.view.passed_to_me, 3)
+                want[7].push(if passing == .None { 3 } else { (deal_no % 4).to_u8() })
+                push_padded(mut want[8], d.legal, 13)
+                for k in 0..52u8 { want[9].push(if d.plays.get(k) is .Some(c) { c.index() } else { 255 }) }
+                for n in net_input(d.view, d.legal) { want_x.push(n) }
+                rows += 1
+            }
+        }
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            assert write_data(cfg, "f", "x")? == rows
+            let facts = std.sys.Fs.read("f")?
+            let input = std.sys.Fs.read("x")?
+            assert tensors(facts, rows)? == want
+            assert input.slice(input.len() - 525 * rows, input.len()) == want_x
+            let mode = if passing == .None { "none\",\"playout\":\"random" } else { "rotate\",\"playout\":\"heuristic" }
+            let meta = "{\"format\":\"blood-cards-hearts\",\"version\":\"1\",\"seed\":\"34\",\"first_deal\":\"4294967292\",\"deals\":\"4\",\"worlds\":\"300\",\"passing\":\"${mode}\"}"
+            assert header_of(facts)?.get("__metadata__")?.encode() == meta
+            assert header_of(input)?.encode() == "{\"__metadata__\":${meta},\"input\":{\"dtype\":\"U8\",\"shape\":[${rows},525],\"data_offsets\":[0,${rows * 525}]}}"
+        }
+    }
+}
+
+test "data: threads, repeats and splits don't change a decision" {
+    for playout in [cards.sim.PolicyKind.Heuristic, cards.sim.PolicyKind.Random] {
+        let cfg = DataConfig { seed: 33, first_deal: 90, deals: 300, worlds: 1, passing: .Rotate, playout }
+        let (facts, input) = provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+            let _ = write_data(cfg, "f", "x")?
+            (std.sys.Fs.read("f")?, std.sys.Fs.read("x")?)
+        }
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            let rows = write_data(cfg, "f", "x")?
+            assert std.sys.Fs.read("f")? == facts
+            assert std.sys.Fs.read("x")? == input
+            let n1 = write_data(DataConfig { deals: 7, ..cfg }, "f1", "x1")?
+            let n2 = write_data(DataConfig { first_deal: 97, deals: 293, ..cfg }, "f2", "x2")?
+            assert n1 + n2 == rows
+            let joined = tensors(std.sys.Fs.read("f1")?, n1)?
+            let more = tensors(std.sys.Fs.read("f2")?, n2)?
+            for i in 0..10u64 { joined[i].append_copy(more[i]) }
+            assert joined == tensors(facts, rows)?
+        }
+    }
+}
+
+test "data: a config that can't be saved is refused before any file is made" {
+    let ok = DataConfig { deals: 1, worlds: 65_535, first_deal: 4_294_967_295 }
+    assert (try ok.check()).is_ok()
+    for bad in [
+        DataConfig { worlds: 0, ..ok },
+        DataConfig { worlds: 65_536, ..ok },
+        DataConfig { deals: 0, ..ok },
+        DataConfig { deals: 2, ..ok },
+        DataConfig { first_deal: 4_294_967_296, ..ok },
+        DataConfig { first_deal: 5, deals: 18_446_744_073_709_551_615, ..ok },
+    ] {
+        assert (try bad.check()).is_err()
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            let refused = { let _ = write_data(bad, "f", "x")?; false } catch {
+                BadConfig { .. } => true
+                std.sys.IoError { .. } => false
+            }
+            assert refused && !std.sys.Fs.exists("f")? && !std.sys.Fs.exists("x")?
+        }
+    }
+}

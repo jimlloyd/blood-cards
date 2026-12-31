@@ -1,0 +1,379 @@
+namespace cards.data
+
+priv const DEAL_STREAM_OFFSET: u64 = 4_294_967_296
+priv const MAX_WORLDS: u64 = 65_535
+priv const MAX_DEAL_NO: u64 = 4_294_967_295
+priv const BATCH_DEALS: u64 = 256
+priv const BATCH_CHUNKS: u64 = 64
+priv const FACTS_HEADER_LEN: u64 = 1536
+priv const INPUT_HEADER_LEN: u64 = 512
+
+/// Passing rule used when generating training deals.
+@derive(Copy, Eq, Show)
+pub enum Passing {
+    None
+    Rotate
+}
+
+/// Configuration for generating Hearts training data.
+@derive(Copy, Eq, Show)
+pub struct DataConfig {
+    pub seed: u64 = 1
+    pub first_deal: u64 = 0
+    pub deals: u64 = 1000
+    pub worlds: u64 = 100
+    pub passing: Passing = .None
+    pub playout: cards.sim.PolicyKind = .Heuristic
+}
+
+/// Error returned when a `DataConfig` cannot be represented in the output format.
+@derive(Eq, Show)
+pub struct BadConfig {
+    pub msg: str
+}
+
+/// Validates that `cfg` fits within the safetensors output format limits.
+pub fn DataConfig.check(cfg: DataConfig) fails { BadConfig } {
+    if cfg.worlds == 0 || cfg.worlds > MAX_WORLDS {
+        fail BadConfig { msg: "worlds must be between 1 and 65535 (got ${cfg.worlds})" }
+    }
+    if cfg.deals == 0 {
+        fail BadConfig { msg: "deals must be at least 1" }
+    }
+    if cfg.first_deal > MAX_DEAL_NO || cfg.deals > (MAX_DEAL_NO - cfg.first_deal) + 1 {
+        fail BadConfig { msg: "deal numbers must be at most 4294967295" }
+    }
+}
+
+/// A recorded multi-choice Hearts decision and its simulation outcome counts.
+@derive(Eq)
+pub struct Decision {
+    pub deal: u64
+    pub leader: cards.core.Seat
+    pub hand: cards.core.CardSet
+    pub plays: cards.core.CardList
+    pub view: cards.hearts.HeartsView
+    pub legal: cards.core.CardSet
+    pub counts: [[u16; 30]; 13]
+}
+
+/// Plays deal `deal_no` under `cfg` and returns every decision with at least two legal moves.
+pub fn play_deal(cfg: DataConfig, deal_no: u64) -> Vec<Decision> {
+    let rng = cards.rng.Xoshiro256.from_stream(cfg.seed, DEAL_STREAM_OFFSET + deal_no)
+    let dealt = cards.deal.Deal4.random_fast(mut rng)
+    let pass_dir = match cfg.passing {
+        .None => cards.hearts.PassDirection.Hold
+        .Rotate => cards.hearts.PassDirection.for_hand((deal_no % 4).to_u16())
+    }
+    let state = cards.hearts.HeartsState.from_deal(dealt, pass_dir, cards.hearts.HeartsRules.standard())
+    if pass_dir != .Hold {
+        let passes: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
+        for s in 0..4u64 {
+            passes[s] = match cfg.playout {
+                .Heuristic => cards.hearts.heuristic_pass(dealt.hands[s])
+                .Random => cards.hearts.random_pass(dealt.hands[s], mut rng)
+            }
+        }
+        state.apply_passes_legal(passes)
+    }
+
+    let start_hands: [cards.core.CardSet; 4] = state.hands
+    let leader = state.current_seat()
+    let plays = cards.core.CardList.new()
+    let decisions: Vec<Decision> = Vec.with_capacity(48)
+
+    while !state.is_hand_over() {
+        let seat = state.current_seat()
+        let legal = state.legal_moves()
+        let how: u64 = rng.below_u64(10)
+        let card: cards.core.Card = if legal.len() > 1 {
+            let view = state.observation(seat)
+            let found = cards.sim.simulated_outcomes(view, legal, cfg.worlds, cfg.playout, mut rng)
+            let chosen: cards.core.Card = if how >= 5 {
+                found.best(legal)
+            } else if how == 0 || cfg.playout == .Random {
+                cards.hearts.random_play(legal, mut rng)
+            } else {
+                cards.hearts.heuristic_play(view, legal)
+            }
+            let counts: [[u16; 30]; 13] = [[0; 30]; 13]
+            for r in 0..13u64 {
+                for c in 0..30u64 {
+                    counts[r][c] = found.counts[r][c].to_u16()
+                }
+            }
+            decisions.push(Decision {
+                deal: deal_no,
+                leader,
+                hand: start_hands[seat.index()],
+                plays,
+                view,
+                legal,
+                counts,
+            })
+            chosen
+        } else {
+            legal.lowest() ?? cards.core.TWO_OF_CLUBS
+        }
+        plays.push(card) ?? ()
+        state.apply_play_legal(card)
+    }
+
+    decisions
+}
+
+priv fn pass_dir_u8(dir: cards.hearts.PassDirection) -> u8 {
+    match dir {
+        .Left => 0
+        .Right => 1
+        .Across => 2
+        .Hold => 3
+    }
+}
+
+priv fn push_cards_padded(mut out: Vec<u8>, set: cards.core.CardSet, width: u64) {
+    let scan = set
+    let written: u64 = 0
+    while written < width && scan.pop_lowest() is .Some(c) {
+        out.push(c.index())
+        written += 1
+    }
+    while written < width {
+        out.push(255)
+        written += 1
+    }
+}
+
+priv fn push_plays_padded(mut out: Vec<u8>, plays: cards.core.CardList) {
+    let n: u8 = plays.len()
+    for k in 0..n {
+        out.push(plays.get_unchecked(k).index())
+    }
+    for _ in n.to_u64()..52u64 {
+        out.push(255)
+    }
+}
+
+@derive(Copy)
+priv struct DealChunk {
+    cfg: DataConfig
+    start_deal: u64
+    count: u64
+}
+
+priv struct ChunkOut {
+    rows: u64
+    counts: Vec<u8>
+    input: Vec<u8>
+    deal: Vec<u8>
+    seat: Vec<u8>
+    leader: Vec<u8>
+    hand: Vec<u8>
+    passed: Vec<u8>
+    received: Vec<u8>
+    pass_dir: Vec<u8>
+    legal: Vec<u8>
+    plays: Vec<u8>
+}
+
+priv fn run_deal_chunk(chunk: DealChunk) -> ChunkOut {
+    let est: u64 = chunk.count * 42
+    let counts: Vec<u8> = Vec.with_capacity(est * 780)
+    let input: Vec<u8> = Vec.with_capacity(est * 525)
+    let deal: Vec<u8> = Vec.with_capacity(est * 4)
+    let seat: Vec<u8> = Vec.with_capacity(est)
+    let leader: Vec<u8> = Vec.with_capacity(est)
+    let hand: Vec<u8> = Vec.with_capacity(est * 13)
+    let passed: Vec<u8> = Vec.with_capacity(est * 3)
+    let received: Vec<u8> = Vec.with_capacity(est * 3)
+    let pass_dir: Vec<u8> = Vec.with_capacity(est)
+    let legal: Vec<u8> = Vec.with_capacity(est * 13)
+    let plays: Vec<u8> = Vec.with_capacity(est * 52)
+    let rows: u64 = 0
+
+    for i in 0..chunk.count {
+        let deal_no: u64 = chunk.start_deal + i
+        for d in play_deal(chunk.cfg, deal_no) {
+            for row in d.counts {
+                for n in row {
+                    counts.push_u16_le(n)
+                }
+            }
+            for b in net_input(d.view, d.legal) {
+                input.push(b)
+            }
+            deal.push_u32_le(d.deal.to_u32())
+            seat.push(d.view.seat.to_u8())
+            leader.push(d.leader.to_u8())
+            push_cards_padded(mut hand, d.hand, 13)
+            push_cards_padded(mut passed, d.view.passed_by_me, 3)
+            push_cards_padded(mut received, d.view.passed_to_me, 3)
+            pass_dir.push(pass_dir_u8(d.view.pass_dir))
+            push_cards_padded(mut legal, d.legal, 13)
+            push_plays_padded(mut plays, d.plays)
+            rows += 1
+        }
+    }
+
+    ChunkOut {
+        rows,
+        counts,
+        input,
+        deal,
+        seat,
+        leader,
+        hand,
+        passed,
+        received,
+        pass_dir,
+        legal,
+        plays,
+    }
+}
+
+priv fn zeros(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(0)
+    }
+    out
+}
+
+priv fn metadata_json(cfg: DataConfig) -> str {
+    let passing_str = match cfg.passing {
+        .None => "none"
+        .Rotate => "rotate"
+    }
+    let playout_str = match cfg.playout {
+        .Heuristic => "heuristic"
+        .Random => "random"
+    }
+    "{\"format\":\"blood-cards-hearts\",\"version\":\"1\",\"seed\":\"${cfg.seed}\",\"first_deal\":\"${cfg.first_deal}\",\"deals\":\"${cfg.deals}\",\"worlds\":\"${cfg.worlds}\",\"passing\":\"${passing_str}\",\"playout\":\"${playout_str}\"}"
+}
+
+priv fn input_header_json(meta: str, rows: u64) -> str {
+    let end: u64 = rows * 525
+    "{\"__metadata__\":${meta},\"input\":{\"dtype\":\"U8\",\"shape\":[${rows},525],\"data_offsets\":[0,${end}]}}"
+}
+
+priv fn facts_header_json(meta: str, rows: u64) -> str {
+    let o0: u64 = 0
+    let o1: u64 = o0 + rows * 780
+    let o2: u64 = o1 + rows * 4
+    let o3: u64 = o2 + rows
+    let o4: u64 = o3 + rows
+    let o5: u64 = o4 + rows * 13
+    let o6: u64 = o5 + rows * 3
+    let o7: u64 = o6 + rows * 3
+    let o8: u64 = o7 + rows
+    let o9: u64 = o8 + rows * 13
+    let o10: u64 = o9 + rows * 52
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"__metadata__\":")
+    out.push_str(meta)
+    out.push_str(",\"counts\":{\"dtype\":\"U16\",\"shape\":[${rows},13,30],\"data_offsets\":[${o0},${o1}]}")
+    out.push_str(",\"deal\":{\"dtype\":\"U32\",\"shape\":[${rows}],\"data_offsets\":[${o1},${o2}]}")
+    out.push_str(",\"seat\":{\"dtype\":\"U8\",\"shape\":[${rows}],\"data_offsets\":[${o2},${o3}]}")
+    out.push_str(",\"leader\":{\"dtype\":\"U8\",\"shape\":[${rows}],\"data_offsets\":[${o3},${o4}]}")
+    out.push_str(",\"hand\":{\"dtype\":\"U8\",\"shape\":[${rows},13],\"data_offsets\":[${o4},${o5}]}")
+    out.push_str(",\"passed\":{\"dtype\":\"U8\",\"shape\":[${rows},3],\"data_offsets\":[${o5},${o6}]}")
+    out.push_str(",\"received\":{\"dtype\":\"U8\",\"shape\":[${rows},3],\"data_offsets\":[${o6},${o7}]}")
+    out.push_str(",\"pass_dir\":{\"dtype\":\"U8\",\"shape\":[${rows}],\"data_offsets\":[${o7},${o8}]}")
+    out.push_str(",\"legal\":{\"dtype\":\"U8\",\"shape\":[${rows},13],\"data_offsets\":[${o8},${o9}]}")
+    out.push_str(",\"plays\":{\"dtype\":\"U8\",\"shape\":[${rows},52],\"data_offsets\":[${o9},${o10}]}}")
+    out.to_str() ?? ""
+}
+
+priv fn build_header(json: str, reserved: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8 + reserved)
+    for i in 0..8u64 {
+        out.push(((reserved >> (8 * i)) & 0xff).to_u8())
+    }
+    let n: u64 = json.len()
+    for i in 0..n {
+        out.push(json.byte(i))
+    }
+    for _ in n..reserved {
+        out.push(' ')
+    }
+    out
+}
+
+/// Generates Hearts training data for `cfg` in parallel batches and writes safetensors files
+/// to `facts_path` and `input_path`, returning the total number of saved decisions.
+pub fn write_data(cfg: DataConfig, facts_path: str, input_path: str) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { BadConfig, std.sys.IoError }
+{
+    cfg.check()?
+
+    let facts = std.sys.Fs.open(facts_path, .Truncate)?
+    defer std.sys.Fs.close(move facts)?
+    let input = std.sys.Fs.open(input_path, .Truncate)?
+    defer std.sys.Fs.close(move input)?
+    std.sys.Fs.write_all(facts, zeros(8 + FACTS_HEADER_LEN))?
+    std.sys.Fs.write_all(input, zeros(8 + INPUT_HEADER_LEN))?
+
+    let cap: u64 = if cfg.deals <= 12_000 { cfg.deals * 44 } else { 500_000 }
+    let deal_buf: Vec<u8> = Vec.with_capacity(cap * 4)
+    let seat_buf: Vec<u8> = Vec.with_capacity(cap)
+    let leader_buf: Vec<u8> = Vec.with_capacity(cap)
+    let hand_buf: Vec<u8> = Vec.with_capacity(cap * 13)
+    let passed_buf: Vec<u8> = Vec.with_capacity(cap * 3)
+    let received_buf: Vec<u8> = Vec.with_capacity(cap * 3)
+    let pass_dir_buf: Vec<u8> = Vec.with_capacity(cap)
+    let legal_buf: Vec<u8> = Vec.with_capacity(cap * 13)
+    let plays_buf: Vec<u8> = Vec.with_capacity(cap * 52)
+
+    let total_rows: u64 = 0
+    let done_deals: u64 = 0
+    while done_deals < cfg.deals {
+        let rem_deals: u64 = cfg.deals - done_deals
+        let batch_n: u64 = if rem_deals < BATCH_DEALS { rem_deals } else { BATCH_DEALS }
+        let n_chunks: u64 = if batch_n < BATCH_CHUNKS { batch_n } else { BATCH_CHUNKS }
+        let jobs: Vec<DealChunk> = Vec.with_capacity(n_chunks)
+        let base: u64 = batch_n / n_chunks
+        let extra: u64 = batch_n % n_chunks
+        let cursor: u64 = cfg.first_deal + done_deals
+        for i in 0..n_chunks {
+            let cnt: u64 = if i < extra { base + 1 } else { base }
+            jobs.push(DealChunk { cfg, start_deal: cursor, count: cnt })
+            cursor += cnt
+        }
+
+        let partials = std.tasks.par_map(jobs, { j => run_deal_chunk(j) })
+        for p in partials {
+            if p.rows > 0 {
+                std.sys.Fs.write_all(facts, p.counts)?
+                std.sys.Fs.write_all(input, p.input)?
+                deal_buf.append_copy(p.deal)
+                seat_buf.append_copy(p.seat)
+                leader_buf.append_copy(p.leader)
+                hand_buf.append_copy(p.hand)
+                passed_buf.append_copy(p.passed)
+                received_buf.append_copy(p.received)
+                pass_dir_buf.append_copy(p.pass_dir)
+                legal_buf.append_copy(p.legal)
+                plays_buf.append_copy(p.plays)
+                total_rows += p.rows
+            }
+        }
+        done_deals += batch_n
+    }
+
+    std.sys.Fs.write_all(facts, deal_buf)?
+    std.sys.Fs.write_all(facts, seat_buf)?
+    std.sys.Fs.write_all(facts, leader_buf)?
+    std.sys.Fs.write_all(facts, hand_buf)?
+    std.sys.Fs.write_all(facts, passed_buf)?
+    std.sys.Fs.write_all(facts, received_buf)?
+    std.sys.Fs.write_all(facts, pass_dir_buf)?
+    std.sys.Fs.write_all(facts, legal_buf)?
+    std.sys.Fs.write_all(facts, plays_buf)?
+
+    let meta = metadata_json(cfg)
+    let facts_header = build_header(facts_header_json(meta, total_rows), FACTS_HEADER_LEN)
+    let input_header = build_header(input_header_json(meta, total_rows), INPUT_HEADER_LEN)
+    let _ = std.sys.Fs.write_at(facts, 0, facts_header)?
+    let _ = std.sys.Fs.write_at(input, 0, input_header)?
+    total_rows
+}
