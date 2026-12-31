@@ -198,3 +198,89 @@ pub fn RankNet.raw(net: RankNet, x: [u8; 525]) -> Vec<f32> {
     }
     out
 }
+
+/// The shape of Jim's HeartsNN (`Window` in the trainer): one window of 11 ranks at its 3 places in each suit, the
+/// same weights for all four suits, then dense layers that see all 12 places side by side.
+pub struct WindowNet {
+    look: Weights
+    dense: Weights
+    last_by_output: Vec<f32>
+    last_bias: Vec<f32>
+}
+
+priv const WINDOW: u64 = 110
+priv const PLACES: u64 = 3
+
+pub fn is_window_net(file: [u8]) -> bool fails { std.Malformed, std.NotFound } {
+    let r = std.bytes.Reader.new(file)
+    let n = r.u64_le() ?? 0
+    let head = std.text.from_utf8_slice(file[8..8 + n])?
+    let end = head.len()
+    (head.find("\"look.weight\"") ?? end) != end
+}
+
+pub fn WindowNet.load(file: [u8]) -> WindowNet fails { std.Malformed, std.NotFound } {
+    let look = weights(file, "look", WINDOW)?
+    let dense = weights(file, "dense", 4 * PLACES * look.outs + 5)?
+    let last_by_output = floats(tensor(file, "last.weight")?)
+    let last_bias = floats(tensor(file, "last.bias")?)
+    let outs = last_bias.len()
+    if look.outs > MAX_WIDTH || dense.outs > MAX_WIDTH || (outs != 208 && outs != 260) || last_by_output.len() != outs * dense.outs {
+        fail std.Malformed { at: 0 }
+    }
+    WindowNet { look, dense, last_by_output, last_bias }
+}
+
+pub fn WindowNet.duplicate(net: WindowNet) -> WindowNet {
+    WindowNet {
+        look: net.look.duplicate(), dense: net.dense.duplicate(), last_by_output: net.last_by_output.clone(), last_bias: net.last_bias.clone(),
+    }
+}
+
+pub fn WindowNet.outs(net: WindowNet) -> u64 { net.last_bias.len() / 52 }
+
+/// The outputs of the cards in `legal`, `outs` to a card, before any sigmoid; 0 for every other card.
+pub fn WindowNet.raw(net: WindowNet, x: [u8; 525], legal: cards.core.CardSet) -> Vec<f32> {
+    let many = net.look.outs
+    let width = net.dense.outs
+    let g: [f32; 1024] = [0.0f32; 1024]
+    for j in 0..width { g[j] = net.dense.b[j] }
+    for place in 0..4 * PLACES {
+        let from = place / PLACES * 130 + place % PLACES * 10
+        let h: [f32; 1024] = [0.0f32; 1024]
+        for j in 0..many { h[j] = net.look.b[j] }
+        for i in 0..WINDOW {
+            if x[from + i] == 0 { continue }
+            let v = x[from + i].to_f32() / 255.0f32
+            let w = net.look.w[i * many..(i + 1) * many]
+            for j in 0..many { h[j] += v * w[j] }
+        }
+        for i in 0..many {
+            if h[i] <= 0.0f32 { continue }
+            let v = h[i]
+            let w = net.dense.w[(place * many + i) * width..(place * many + i + 1) * width]
+            for j in 0..width { g[j] += v * w[j] }
+        }
+    }
+    for i in 0..5u64 {
+        if x[520 + i] == 0 { continue }
+        let v = x[520 + i].to_f32() / 255.0f32
+        let at = (4 * PLACES * many + i) * width
+        let w = net.dense.w[at..at + width]
+        for j in 0..width { g[j] += v * w[j] }
+    }
+    let outs = net.outs()
+    let out: Vec<f32> = Vec.with_capacity(52 * outs)
+    for card in 0..52u8 {
+        let wanted = legal.contains(cards.core.Card.from_index_unchecked(card))
+        for q in 0..outs {
+            if !wanted { out.push(0.0f32); continue }
+            let at = card.to_u64() * outs + q
+            let w = net.last_by_output[at * width..(at + 1) * width]
+            let sum: f32 = net.last_bias[at]
+            for j in 0..width { if g[j] > 0.0f32 { sum += g[j] * w[j] } }
+            out.push(sum)
+        }
+    }
+    out
+}

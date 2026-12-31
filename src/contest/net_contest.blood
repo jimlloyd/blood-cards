@@ -16,6 +16,8 @@ pub struct Net {
     pub outs: u64
     /// A net that reads along the ranks. It is then the whole net, and the layers above are empty.
     pub ranks: Option<RankNet>
+    /// The same for a net with one wide window on each suit.
+    pub window: Option<WindowNet>
 }
 
 /// The bytes of one tensor in a safetensors file.
@@ -52,7 +54,11 @@ priv fn turned(v: Vec<f32>, rows: u64, cols: u64) -> Vec<f32> {
 pub fn Net.load(file: [u8]) -> Net fails { std.Malformed, std.NotFound } {
     if is_rank_net(file)? {
         let ranks = RankNet.load(file)?
-        return Net { width: 0, a: [], a0: [], b: [], b0: [], c: [], c0: [], outs: ranks.outs(), ranks: .Some(ranks) }
+        return Net { width: 0, a: [], a0: [], b: [], b0: [], c: [], c0: [], outs: ranks.outs(), ranks: .Some(ranks), window: .None }
+    }
+    if is_window_net(file)? {
+        let window = WindowNet.load(file)?
+        return Net { width: 0, a: [], a0: [], b: [], b0: [], c: [], c0: [], outs: window.outs(), ranks: .None, window: .Some(window) }
     }
     let a = floats(tensor(file, "l1.weight")?)
     let b = floats(tensor(file, "l2.weight")?)
@@ -74,12 +80,14 @@ pub fn Net.load(file: [u8]) -> Net fails { std.Malformed, std.NotFound } {
         c0,
         outs,
         ranks: .None,
+        window: .None,
     }
 }
 
 pub fn Net.duplicate(net: Net) -> Net {
     let ranks: Option<RankNet> = if net.ranks is .Some(r) { .Some(r.duplicate()) } else { .None }
-    Net { ranks, width: net.width, a: net.a.clone(), a0: net.a0.clone(), b: net.b.clone(), b0: net.b0.clone(), c: net.c.clone(), c0: net.c0.clone(), outs: net.outs }
+    let window: Option<WindowNet> = if net.window is .Some(w) { .Some(w.duplicate()) } else { .None }
+    Net { ranks, window, width: net.width, a: net.a.clone(), a0: net.a0.clone(), b: net.b.clone(), b0: net.b0.clone(), c: net.c.clone(), c0: net.c0.clone(), outs: net.outs }
 }
 
 priv fn sigmoid(x: f64) -> f64 { 1.0 / (1.0 + (-x).exp()) }
@@ -93,8 +101,8 @@ priv fn edge_of(o: [f64; 5], outs: u64, taken: f64) -> f64 {
 
 /// The edge the net expects from each legal card, lowest first.
 pub fn Net.scores(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [f64; 13] {
-    if net.ranks is .Some(r) {
-        let all = r.raw(x)
+    let read: Option<Vec<f32>> = if net.ranks is .Some(r) { .Some(r.raw(x)) } else if net.window is .Some(w) { .Some(w.raw(x, legal)) } else { .None }
+    if read is .Some(all) {
         let out: [f64; 13] = [0.0; 13]
         let scan = legal
         let row: u64 = 0
