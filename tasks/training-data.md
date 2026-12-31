@@ -11,10 +11,6 @@ A card is saved as its index, 0 to 51 (`Card.index`), and a seat as 0 to 3 (`Sea
 **1. One piece of code runs the simulations.** In `src/sim/simulating_player.blood`:
 
 ```
-@repr(u8)
-@derive(Copy, Eq, Show)
-pub enum Playout { Heuristic, Random }    // who finishes each hand, in all four seats
-
 @derive(Eq)
 pub struct Outcomes {
     pub worlds: u64                // how many worlds each card was played in
@@ -22,12 +18,13 @@ pub struct Outcomes {
     pub counts: [[u64; 30]; 13]
 }
 pub fn simulated_outcomes(
-    view: cards.hearts.HeartsView, legal: cards.core.CardSet, worlds: u64, playout: Playout,
+    view: cards.hearts.HeartsView, legal: cards.core.CardSet, worlds: u64, playout: PolicyKind,
     mut rng: cards.rng.Xoshiro256,
 ) -> Outcomes
 pub fn Outcomes.best(o: Outcomes, legal: cards.core.CardSet) -> cards.core.Card
 ```
 
+- `playout` says who finishes each hand, in all four seats. `PolicyKind` is already in `sim/runner.blood`.
 - One row for each legal card, lowest first. Unused rows are 0.
 - In `counts`, columns 0 to 26 are how many worlds ended with me having taken that many points, so 26 is my own moon. Column 27 is someone else shooting the moon, and those are **not** counted in 0 to 26. Column 28 is me winning this trick. Column 29 is me ending the hand with the queen of spades among the cards I took, whenever I took it, so a net can learn the hearts and the queen apart.
 - With `.Heuristic` it does just what `simulated_play` does today, draw for draw. `simulated_play` calls it that way and changes no answer, for any rules and any number of worlds. Keep its margins: with the jack of diamonds rule, the counts alone can't give its answer.
@@ -77,7 +74,7 @@ pub struct DataConfig {
     pub deals: u64 = 1000
     pub worlds: u64 = 100
     pub passing: Passing = .None
-    pub playout: cards.sim.Playout = .Heuristic
+    pub playout: cards.sim.PolicyKind = .Heuristic
 }
 
 pub fn play_deal(cfg: DataConfig, deal_no: u64) -> Vec<Decision>
@@ -206,7 +203,7 @@ test "holder counts: a whole deal unseen, and an impossible one" {
 namespace cards.sim
 
 /// The worlds a decision should be simulated in, and each one's luck if the playout has any.
-priv fn worlds_for(view: cards.hearts.HeartsView, n: u64, playout: Playout, mut rng: cards.rng.Xoshiro256) -> (Vec<cards.hearts.HeartsState>, Vec<u64>) {
+priv fn worlds_for(view: cards.hearts.HeartsView, n: u64, playout: PolicyKind, mut rng: cards.rng.Xoshiro256) -> (Vec<cards.hearts.HeartsState>, Vec<u64>) {
     let space = view.undetermined_space()
     let total = space.count_u64()
     let worlds: Vec<cards.hearts.HeartsState> = []
@@ -278,7 +275,7 @@ test "outcomes: worlds are counted by points, moons and tricks" {
         let view = st.observation(me)
         if view.undetermined_space().count_u64() < 20 { few += 1 }
         let before: [[u64; 30]; 13] = [[0; 30]; 13]
-        for playout in [Playout.Heuristic, Playout.Random] {
+        for playout in [PolicyKind.Heuristic, PolicyKind.Random] {
             let rng = cards.rng.Xoshiro256.from_seed(seed + 900)
             let (worlds, luck) = worlds_for(view, 20, playout, mut rng)
             let want = counts_over(worlds, luck, me)
@@ -381,7 +378,9 @@ test "net input: every column, with the chances from a list of the arrangements 
     let halves: u64 = 0
     let listed: u64 = 0
     let passed: u64 = 0
-    for deal_no in 300..324u64 {
+    let deals: Vec<u64> = [435, 763, 1111, 1123]    // floating point gets a half wrong in each
+    for k in 300..324u64 { deals.push(k) }
+    for deal_no in deals {
         for d in play_deal(DataConfig { seed: 35, worlds: 1, passing: .Rotate }, deal_no) {
             let space = d.view.undetermined_space()
             let total = space.count_u64()
@@ -425,7 +424,7 @@ const NAMES: [str; 10] = ["counts", "deal", "seat", "leader", "hand", "passed", 
 const TYPES: [str; 10] = ["U16", "U32", "U8", "U8", "U8", "U8", "U8", "U8", "U8", "U8"]
 const SHAPES: [str; 10] = [",13,30", "", "", "", ",13", ",3", ",3", "", ",13", ",52"]
 const WIDTHS: [u64; 10] = [780, 4, 1, 1, 13, 3, 3, 1, 13, 52]
-const MODES: [(Passing, cards.sim.Playout); 4] = [
+const MODES: [(Passing, cards.sim.PolicyKind); 4] = [
     (.None, .Heuristic), (.Rotate, .Heuristic), (.None, .Random), (.Rotate, .Random),
 ]
 
@@ -545,7 +544,7 @@ test "data: both files hold what the decisions say, and follow the safetensors r
 }
 
 test "data: threads, repeats and splits don't change a decision" {
-    for playout in [cards.sim.Playout.Heuristic, cards.sim.Playout.Random] {
+    for playout in [cards.sim.PolicyKind.Heuristic, cards.sim.PolicyKind.Random] {
         let cfg = DataConfig { seed: 33, first_deal: 90, deals: 300, worlds: 1, passing: .Rotate, playout }
         let (facts, input) = provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
             let _ = write_data(cfg, "f", "x")?
