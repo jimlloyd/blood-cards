@@ -1,0 +1,217 @@
+namespace cards.label
+
+/// A run of deals to label.
+priv struct Job {
+    first: u64
+    count: u64
+    seed: u64
+    worlds: u64
+    net: cards.contest.Net
+    judge: Option<cards.contest.Net>
+}
+
+priv struct Part {
+    rows: u64
+    chances: std.bytes.Bytes
+    deal: std.bytes.Bytes
+    hand: std.bytes.Bytes
+    legal: std.bytes.Bytes
+    plays: std.bytes.Bytes
+    who: std.bytes.Bytes
+    input: std.bytes.Bytes
+}
+
+/// label OUT_PREFIX FIRST_DEAL DEALS SEED WORLDS NET [JUDGE]
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run() catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("malformed"); 2 }
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("bad number"); 2 }
+            std.NotFound { .. } => { std.sys.Stdio.eprintln("not in the file"); 2 }
+        }
+    }
+}
+
+/// Each legal card's outcome, lowest first, averaged over `worlds` arrangements of the hidden cards (all of them if fewer).
+priv fn average(j: Job, view: cards.hearts.HeartsView, legal: cards.core.CardSet, mut rng: cards.rng.Xoshiro256) -> [cards.contest.Outcome; 13] {
+    let sum: [cards.contest.Outcome; 13] = [cards.contest.Outcome {}; 13]
+    let space = view.undetermined_space()
+    let every = space.count_u64() <= j.worlds
+    let n: u64 = if every { space.count_u64() } else { j.worlds }
+    for id in 0..n {
+        let hands = if every {
+            space.unrank_u64_unchecked(id)
+        } else {
+            let (h, _) = space.sample(mut rng)
+            h
+        }
+        let world = view.world(hands, mut rng)
+        let scan = legal
+        let row: u64 = 0
+        while scan.pop_lowest() is .Some(card) {
+            let game = world.clone()
+            game.apply_play_legal(card)
+            let o = j.net.outcome(j.judge, game, view.seat, card)
+            sum[row].hearts += o.hearts
+            sum[row].queen += o.queen
+            sum[row].trick += o.trick
+            sum[row].my_moon += o.my_moon
+            sum[row].other_moon += o.other_moon
+            row += 1
+        }
+    }
+    let k = n.to_f64()
+    for row in 0..13u64 {
+        let s = sum[row]
+        sum[row] = cards.contest.Outcome { hearts: s.hearts / k, queen: s.queen / k, trick: s.trick / k, my_moon: s.my_moon / k, other_moon: s.other_moon / k }
+    }
+    sum
+}
+
+/// The same deals and the same mix of cards as `cards.trial`, with the net in the heuristic's place: half the time the
+/// best card by the labels, four times in ten the net's own choice, one in ten a random card.
+priv fn make_part(j: Job) -> Part {
+    let p = Part {
+        rows: 0,
+        chances: std.bytes.Bytes.new(),
+        deal: std.bytes.Bytes.new(),
+        hand: std.bytes.Bytes.new(),
+        legal: std.bytes.Bytes.new(),
+        plays: std.bytes.Bytes.new(),
+        who: std.bytes.Bytes.new(),
+        input: std.bytes.Bytes.new(),
+    }
+    for k in j.first..j.first + j.count {
+        let rng = cards.rng.Xoshiro256.from_stream(j.seed, k)
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+        let plays: [u8; 52] = [255; 52]
+        let n_plays: u64 = 0
+        while st.phase == .Playing {
+            let seat = st.current_seat()
+            let legal = st.legal_moves()
+            let view = st.observation(seat)
+            let how = rng.below_u64(10)
+            let card = j.net.choose(view, legal)
+            if legal.len() >= 2 {
+                let got = average(j, view, legal, mut rng)
+                p.rows += 1
+                p.deal.push_u32_le(k.to_u32())
+                let mine = deal.hands[seat.index()]
+                while mine.pop_lowest() is .Some(c) { p.hand.push_byte(c.index()) }
+                p.plays.push_bytes(plays)
+                p.who.push_byte(seat.to_u8())
+                let scan = legal
+                let top: f64 = -1000.0
+                for row in 0..13u64 {
+                    if scan.pop_lowest() is .Some(c) {
+                        p.legal.push_byte(c.index())
+                        // Sums of thirds: a tie must not turn on rounding.
+                        if got[row].edge() > top + 1e-9 {
+                            top = got[row].edge()
+                            if how >= 5 { card = c }
+                        }
+                    } else {
+                        p.legal.push_byte(255)
+                    }
+                    for v in [got[row].hearts, got[row].queen, got[row].trick, got[row].my_moon, got[row].other_moon] {
+                        p.chances.push_u32_le(v.to_f32().to_bits())
+                    }
+                }
+                p.input.push_bytes(cards.trial.features(view, legal))
+            }
+            if how == 0 { card = cards.hearts.random_play(legal, mut rng) }
+            plays[n_plays] = card.index()
+            n_plays += 1
+            st.apply_play_legal(card)
+        }
+    }
+    p
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+/// Version 2 of the training file: `chances` (13 cards by 5 numbers) in the place of `counts`.
+priv fn write_files(base: str, parts: Vec<Part>, meta: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for p in parts { n += p.rows }
+    let names: [str; 6] = ["chances", "deal", "hand", "legal", "plays", "seat"]
+    let types: [str; 6] = ["F32", "U32", "U8", "U8", "U8", "U8"]
+    let shapes: [str; 6] = ["$n,13,5", "$n", "$n,13", "$n,13", "$n,52", "$n"]
+    let sizes: [u64; 6] = [260, 4, 13, 13, 52, 1]
+    let body = "\"__metadata__\":{${meta}}"
+    let at: u64 = 0
+    for i in 0..6u64 {
+        body.push(",")
+        body.push(cards.trial.entry(names[i], types[i], shapes[i], at, at + sizes[i] * n))
+        at += sizes[i] * n
+    }
+    let out = cards.trial.header(body)
+    for p in parts { out.push_bytes(p.chances) }
+    for p in parts { out.push_bytes(p.deal) }
+    for p in parts { out.push_bytes(p.hand) }
+    for p in parts { out.push_bytes(p.legal) }
+    for p in parts { out.push_bytes(p.plays) }
+    for p in parts { out.push_bytes(p.who) }
+    let e = cards.trial.entry("input", "U8", "$n,525", 0, 525 * n)
+    let inp = cards.trial.header("\"__metadata__\":{${meta}},${e}")
+    for p in parts { inp.push_bytes(p.input) }
+    // The facts go last, each file whole or not at all: a run that was stopped can see which parts are done.
+    std.sys.Fs.write_atomic("${base}.input.safetensors", inp.into_vec())?
+    std.sys.Fs.write_atomic("${base}.facts.safetensors", out.into_vec())?
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let a = std.os.args()
+    if a.len() != 6 && a.len() != 7 {
+        std.sys.Stdio.eprintln("usage: label OUT_PREFIX FIRST_DEAL DEALS SEED WORLDS NET [JUDGE]")
+        return 2
+    }
+    let first = std.num.parse_u64(a[1])?
+    let deals = std.num.parse_u64(a[2])?
+    let seed = std.num.parse_u64(a[3])?
+    let worlds = std.num.parse_u64(a[4])?
+    let file = std.sys.Fs.read(a[5])?
+    let net = cards.contest.Net.load(file)?
+    let sum = hex(std.crypto.sha256(file))
+    let judge: Option<cards.contest.Net> = .None
+    let judge_sum = sum.clone()
+    if a.len() == 7 {
+        let second = std.sys.Fs.read(a[6])?
+        judge = .Some(cards.contest.Net.load(second)?)
+        judge_sum = hex(std.crypto.sha256(second))
+    }
+    let right = net.outs == 5 && (if judge is .Some(j) { j.outs == 5 } else { true })
+    if !right || worlds == 0 {
+        std.sys.Stdio.eprintln("needs nets with five outputs a card, and at least one simulation")
+        return 2
+    }
+    let jobs: Vec<Job> = []
+    let at: u64 = 0
+    while at < deals {
+        let n: u64 = if deals - at < 10 { deals - at } else { 10 }
+        let says = if judge is .Some(j) { Option<cards.contest.Net>.Some(j.duplicate()) } else { Option<cards.contest.Net>.None }
+        jobs.push(Job { first: first + at, count: n, seed, worlds, net: net.duplicate(), judge: says })
+        at += n
+    }
+    let t0 = std.perf.now_ns()
+    let parts = std.tasks.par_map(jobs, { j => make_part(j) })
+    let made = (std.perf.now_ns() - t0) / 1_000_000
+    let n: u64 = 0
+    for p in parts { n += p.rows }
+    let meta = "\"deals\":\"${deals}\",\"finish\":\"stop\",\"first_deal\":\"${first}\",\"format\":\"hearts-trial-0\",\"judge_sha256\":\"${judge_sum}\",\"net_sha256\":\"${sum}\",\"seed\":\"${seed}\",\"version\":\"2\",\"worlds\":\"${worlds}\""
+    write_files(a[0], parts, meta)?
+    std.sys.Stdio.write_out("decisions=$n simulate_ms=$made\n")?
+    0
+}

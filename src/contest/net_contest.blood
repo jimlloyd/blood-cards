@@ -120,15 +120,21 @@ priv fn edge_of(o: [f64; 5], outs: u64, taken: f64) -> f64 {
 
 /// The edge the net expects from each legal card, lowest first.
 pub fn Net.scores(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [f64; 13] {
+    let all = net.outputs(x, legal)
+    let out: [f64; 13] = [0.0; 13]
+    for i in 0..legal.len().to_u64() { out[i] = edge_of(all[i], net.outs, x[520].to_f64() / 9.0) }
+    out
+}
+
+/// The net's own numbers for each legal card, lowest first.
+priv fn Net.outputs(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [[f64; 5]; 13] {
     let read: Option<Vec<f32>> = if net.ranks is .Some(r) { .Some(r.raw(x)) } else if net.window is .Some(w) { .Some(w.raw(x, legal)) } else { .None }
     if read is .Some(all) {
-        let out: [f64; 13] = [0.0; 13]
+        let out: [[f64; 5]; 13] = [[0.0; 5]; 13]
         let scan = legal
         let row: u64 = 0
         while scan.pop_lowest() is .Some(card) {
-            let o: [f64; 5] = [0.0; 5]
-            for q in 0..net.outs { o[q] = all[card.index_u64() * net.outs + q].to_f64() }
-            out[row] = edge_of(o, net.outs, x[520].to_f64() / 9.0)
+            for q in 0..net.outs { out[row][q] = all[card.index_u64() * net.outs + q].to_f64() }
             row += 1
         }
         return out
@@ -150,20 +156,17 @@ pub fn Net.scores(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [f64; 13
         let col = net.b[i * width..(i + 1) * width]
         for j in 0..width { g[j] += v * col[j] }
     }
-    let out: [f64; 13] = [0.0; 13]
-    let taken: f64 = x[520].to_f64() / 9.0
+    let out: [[f64; 5]; 13] = [[0.0; 5]; 13]
     let scan = legal
     let row: u64 = 0
     while scan.pop_lowest() is .Some(card) {
-        let o: [f64; 5] = [0.0; 5]
         for q in 0..net.outs {
             let at = card.index_u64() * net.outs + q
             let w = net.c[at * width..(at + 1) * width]
             let sum: f32 = net.c0[at]
             for j in 0..width { if g[j] > 0.0f32 { sum += g[j] * w[j] } }
-            o[q] = sum.to_f64()
+            out[row][q] = sum.to_f64()
         }
-        out[row] = edge_of(o, net.outs, taken)
         row += 1
     }
     out
@@ -208,6 +211,79 @@ pub struct Look {
     pub worlds: u64 = 0
     /// Spend the same number of simulated hands in rounds, dropping the worse half of the cards after each.
     pub focus: bool = false
+    /// Where a simulated hand stops, what the cards already taken settle replaces the net's guess. `.ShortNet` only,
+    /// with a net of five outputs.
+    pub known: bool = false
+}
+
+/// What became of one card in a simulated hand: a count where the hand was played out, a chance where it stopped.
+@derive(Copy)
+pub struct Outcome {
+    /// Hearts I take in the whole hand, 0 to 13.
+    pub hearts: f64 = 0.0
+    pub queen: f64 = 0.0
+    pub trick: f64 = 0.0
+    pub my_moon: f64 = 0.0
+    pub other_moon: f64 = 0.0
+}
+
+/// My edge in points for these chances.
+pub fn Outcome.edge(o: Outcome) -> f64 {
+    (26.0 - 4.0 * (o.hearts + 13.0 * o.queen) + 156.0 * o.my_moon - 52.0 * o.other_moon) / 3.0
+}
+
+/// What the cards taken so far settle, in place of the guess `o`.
+priv fn settled(o: Outcome, game: cards.hearts.HeartsState, me: cards.core.Seat) -> Outcome {
+    let m = me.index()
+    let mine = game.taken_by[m].suit_len(.Hearts).to_f64()
+    let gone: f64 = 0.0
+    let others_with_points: u64 = 0
+    let queen_gone = false
+    for s in 0..4u64 {
+        if s == m { continue }
+        gone += game.taken_by[s].suit_len(.Hearts).to_f64()
+        if game.points_taken[s] > 0 { others_with_points += 1 }
+        if game.taken_by[s].contains(cards.core.QUEEN_OF_SPADES) { queen_gone = true }
+    }
+    let out = o
+    if out.hearts < mine { out.hearts = mine }
+    if out.hearts > 13.0 - gone { out.hearts = 13.0 - gone }
+    if queen_gone { out.queen = 0.0 }
+    if game.taken_by[m].contains(cards.core.QUEEN_OF_SPADES) { out.queen = 1.0 }
+    if others_with_points > 0 { out.my_moon = 0.0 }
+    if game.points_taken[m] > 0 || others_with_points > 1 { out.other_moon = 0.0 }
+    for s in 0..4u64 {
+        if game.points_taken[s] == 26 { if s == m { out.my_moon = 1.0 } else { out.other_moon = 1.0 } }
+    }
+    out
+}
+
+/// What `card`, just played by `me` in `start`, leads to when the hand stops at my next choice. The net plays the
+/// other cards and picks mine at the stop; `judge`, or the net itself, says what that one is worth. Both need five outputs.
+pub fn Net.outcome(net: Net, judge: Option<Net>, start: cards.hearts.HeartsState, me: cards.core.Seat, card: cards.core.Card) -> Outcome {
+    let game = start.clone()
+    while game.phase == .Playing {
+        let seat = game.current_seat()
+        let legal = game.legal_moves()
+        let next = legal.lowest() ?? cards.core.TWO_OF_CLUBS
+        if legal.len() >= 2 {
+            let view = game.observation(seat)
+            if seat == me {
+                let x = cards.trial.features(view, legal)
+                let s = net.scores(x, legal)
+                let best: u64 = 0
+                for i in 1..legal.len().to_u64() { if s[i] > s[best] { best = i } }
+                let o = if judge is .Some(other) { other.outputs(x, legal)[best] } else { net.outputs(x, legal)[best] }
+                let trick: f64 = if game.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 }
+                let guess = Outcome { hearts: 13.0 * o[0], queen: sigmoid(o[4]), trick, my_moon: sigmoid(o[2]), other_moon: sigmoid(o[3]) }
+                return settled(guess, game, me)
+            }
+            next = net.choose(view, legal)
+        }
+        game.apply_play_legal(next)
+    }
+    let trick: f64 = if game.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 }
+    settled(Outcome { trick }, game, me)
 }
 
 /// My edge in points (the others' average less mine) for `game`, with my card already played. Where the hand is stopped
@@ -264,7 +340,7 @@ pub fn Net.look_choose(
         while scan.pop_lowest() is .Some(card) {
             let game = world.clone()
             game.apply_play_legal(card)
-            totals[row] += worth(net, judge, game, view.seat, look.kind)
+            totals[row] += if look.known { net.outcome(judge, game, view.seat, card).edge() } else { worth(net, judge, game, view.seat, look.kind) }
             row += 1
         }
     }
@@ -314,7 +390,7 @@ priv fn Net.focus_choose(
             while scan.pop_lowest() is .Some(card) {
                 let game = world.clone()
                 game.apply_play_legal(card)
-                totals[card.index_u64()] += worth(net, judge, game, view.seat, look.kind)
+                totals[card.index_u64()] += if look.known { net.outcome(judge, game, view.seat, card).edge() } else { worth(net, judge, game, view.seat, look.kind) }
             }
         }
         for _ in 0..m / 2 {

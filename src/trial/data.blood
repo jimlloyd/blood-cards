@@ -205,11 +205,11 @@ pub fn make_part(j: Job) -> Part {
 }
 
 /// Header entries in a fixed order, so the same numbers give the same bytes.
-priv fn entry(name: str, dtype: str, shape: str, from: u64, to: u64) -> str {
+pub fn entry(name: str, dtype: str, shape: str, from: u64, to: u64) -> str {
     "\"${name}\":{\"dtype\":\"${dtype}\",\"shape\":[${shape}],\"data_offsets\":[${from},${to}]}"
 }
 
-priv fn header(body: str) -> std.bytes.Bytes {
+pub fn header(body: str) -> std.bytes.Bytes {
     let text = "{${body}}"
     while text.len() % 8 != 0 { text.push(" ") }
     let out = std.bytes.Bytes.new()
