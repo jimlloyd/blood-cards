@@ -199,17 +199,17 @@ pub fn RankNet.raw(net: RankNet, x: [u8; 525]) -> Vec<f32> {
     out
 }
 
-/// The shape of Jim's HeartsNN (`Window` in the trainer): one window of 11 ranks at its 3 places in each suit, the
-/// same weights for all four suits, then dense layers that see all 12 places side by side.
+/// The shape of Jim's HeartsNN (`Window` in the trainer): one window of 11 ranks at its 3 places in each suit, or
+/// of 12 at its 2, the same weights for all four suits, then dense layers that see every place side by side.
 pub struct WindowNet {
+    /// How many ranks the window covers, and at how many places in a suit it fits.
+    ranks: u64
+    places: u64
     look: Weights
     dense: Weights
     last_by_output: Vec<f32>
     last_bias: Vec<f32>
 }
-
-priv const WINDOW: u64 = 110
-priv const PLACES: u64 = 3
 
 pub fn is_window_net(file: [u8]) -> bool fails { std.Malformed, std.NotFound } {
     let r = std.bytes.Reader.new(file)
@@ -220,20 +220,23 @@ pub fn is_window_net(file: [u8]) -> bool fails { std.Malformed, std.NotFound } {
 }
 
 pub fn WindowNet.load(file: [u8]) -> WindowNet fails { std.Malformed, std.NotFound } {
-    let look = weights(file, "look", WINDOW)?
-    let dense = weights(file, "dense", 4 * PLACES * look.outs + 5)?
+    let many = floats(tensor(file, "look.bias")?).len()
+    let ranks: u64 = if floats(tensor(file, "look.weight")?).len() == 120 * many { 12 } else { 11 }
+    let places = 14 - ranks
+    let look = weights(file, "look", 10 * ranks)?
+    let dense = weights(file, "dense", 4 * places * look.outs + 5)?
     let last_by_output = floats(tensor(file, "last.weight")?)
     let last_bias = floats(tensor(file, "last.bias")?)
     let outs = last_bias.len()
     if look.outs > MAX_WIDTH || dense.outs > MAX_WIDTH || (outs != 208 && outs != 260) || last_by_output.len() != outs * dense.outs {
         fail std.Malformed { at: 0 }
     }
-    WindowNet { look, dense, last_by_output, last_bias }
+    WindowNet { ranks, places, look, dense, last_by_output, last_bias }
 }
 
 pub fn WindowNet.duplicate(net: WindowNet) -> WindowNet {
     WindowNet {
-        look: net.look.duplicate(), dense: net.dense.duplicate(), last_by_output: net.last_by_output.clone(), last_bias: net.last_bias.clone(),
+        ranks: net.ranks, places: net.places, look: net.look.duplicate(), dense: net.dense.duplicate(), last_by_output: net.last_by_output.clone(), last_bias: net.last_bias.clone(),
     }
 }
 
@@ -245,11 +248,12 @@ pub fn WindowNet.raw(net: WindowNet, x: [u8; 525], legal: cards.core.CardSet) ->
     let width = net.dense.outs
     let g: [f32; 1024] = [0.0f32; 1024]
     for j in 0..width { g[j] = net.dense.b[j] }
-    for place in 0..4 * PLACES {
-        let from = place / PLACES * 130 + place % PLACES * 10
+    let places = net.places
+    for place in 0..4 * places {
+        let from = place / places * 130 + place % places * 10
         let h: [f32; 1024] = [0.0f32; 1024]
         for j in 0..many { h[j] = net.look.b[j] }
-        for i in 0..WINDOW {
+        for i in 0..10 * net.ranks {
             if x[from + i] == 0 { continue }
             let v = x[from + i].to_f32() / 255.0f32
             let w = net.look.w[i * many..(i + 1) * many]
@@ -265,7 +269,7 @@ pub fn WindowNet.raw(net: WindowNet, x: [u8; 525], legal: cards.core.CardSet) ->
     for i in 0..5u64 {
         if x[520 + i] == 0 { continue }
         let v = x[520 + i].to_f32() / 255.0f32
-        let at = (4 * PLACES * many + i) * width
+        let at = (4 * places * many + i) * width
         let w = net.dense.w[at..at + width]
         for j in 0..width { g[j] += v * w[j] }
     }
