@@ -138,12 +138,16 @@ pub enum LookKind {
     ShortRule
     /// The net plays every seat to the end of the hand.
     FullNet
+    /// The heuristic plays every seat to the end of the hand.
+    FullRule
 }
 
 @derive(Copy, Eq, Show)
 pub struct Look {
     pub kind: LookKind = .Plain
     pub worlds: u64 = 0
+    /// Spend the same number of simulated hands in rounds, dropping the worse half of the cards after each.
+    pub focus: bool = false
 }
 
 /// My edge in points (the others' average less mine) for `game`, with my card already played.
@@ -155,13 +159,13 @@ priv fn worth(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat, ki
         let card = legal.lowest() ?? cards.core.TWO_OF_CLUBS
         if legal.len() >= 2 {
             let view = game.observation(seat)
-            if seat == me && kind != .FullNet {
+            if seat == me && kind != .FullNet && kind != .FullRule {
                 let s = net.scores(cards.trial.features(view, legal), legal)
                 let top = s[0]
                 for i in 1..legal.len().to_u64() { if s[i] > top { top = s[i] } }
                 return top
             }
-            card = if kind == .ShortRule { cards.hearts.heuristic_play(view, legal) } else { net.choose(view, legal) }
+            card = if kind == .ShortRule || kind == .FullRule { cards.hearts.heuristic_play(view, legal) } else { net.choose(view, legal) }
         }
         game.apply_play_legal(card)
     }
@@ -182,6 +186,7 @@ pub fn Net.look_choose(
     let space = view.undetermined_space()
     let every = space.count_u64() <= look.worlds
     let n: u64 = if every { space.count_u64() } else { look.worlds }
+    if look.focus && !every && legal.len() > 2 { return net.focus_choose(look, view, legal, mut rng) }
     let totals: [f64; 13] = [0.0; 13]
     for id in 0..n {
         let hands = if every {
@@ -212,6 +217,51 @@ pub fn Net.look_choose(
         row += 1
     }
     best
+}
+
+/// `look.worlds` simulated hands a card in all, shared out by sequential halving: equal rounds, each on the cards
+/// still in, which all meet the same worlds. The worse half goes after each round.
+priv fn Net.focus_choose(
+    net: Net,
+    look: Look,
+    view: cards.hearts.HeartsView,
+    legal: cards.core.CardSet,
+    mut rng: cards.rng.Xoshiro256,
+) -> cards.core.Card {
+    let space = view.undetermined_space()
+    let count = legal.len().to_u64()
+    let rounds: u64 = 0
+    let left = count
+    while left > 1 {
+        left = (left + 1) / 2
+        rounds += 1
+    }
+    let budget = look.worlds * count / rounds
+    let alive = legal
+    let totals: [f64; 52] = [0.0; 52]
+    for _ in 0..rounds {
+        let m = alive.len().to_u64()
+        let each: u64 = if budget / m > 0 { budget / m } else { 1 }
+        for _ in 0..each {
+            let (hands, _) = space.sample(mut rng)
+            let world = view.world(hands, mut rng)
+            let scan = alive
+            while scan.pop_lowest() is .Some(card) {
+                let game = world.clone()
+                game.apply_play_legal(card)
+                totals[card.index_u64()] += worth(net, game, view.seat, look.kind)
+            }
+        }
+        for _ in 0..m / 2 {
+            let scan = alive
+            let worst = scan.pop_lowest() ?? cards.core.TWO_OF_CLUBS
+            while scan.pop_lowest() is .Some(card) {
+                if totals[card.index_u64()] <= totals[worst.index_u64()] { worst = card }
+            }
+            alive = alive.without_card(worst)
+        }
+    }
+    alive.lowest() ?? cards.core.TWO_OF_CLUBS
 }
 
 priv struct NetJob {

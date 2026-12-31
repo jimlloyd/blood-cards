@@ -20,17 +20,19 @@ priv fn show(name: str, r: cards.contest.SwappedPair) needs { std.sys.Stdio } fa
     std.sys.Stdio.write_out("${name}: edge $m +/- $e points a hand, Elo $elo +/- $ee, deals ${r.edge.deals}\n")?
 }
 
-/// plain | short:W | shortrule:W | full:W
+/// plain | short:W | shortrule:W | full:W | fullrule:W, or any with + in front of the colon to drop cards early
 priv fn look_of(text: str) -> cards.contest.Look fails { std.Malformed, std.Overflow } {
     if text == "plain" { return cards.contest.Look {} }
     let at = text.find(":") ?? 0
-    let kind: cards.contest.LookKind = match text[0..at] {
+    let focus = at > 0 && text.byte(at - 1) == '+'
+    let kind: cards.contest.LookKind = match text[0..(if focus { at - 1 } else { at })] {
         "short" => .ShortNet
         "shortrule" => .ShortRule
         "full" => .FullNet
+        "fullrule" => .FullRule
         _ => fail std.Malformed { at: 0 }
     }
-    cards.contest.Look { kind, worlds: std.num.parse_u64(text[at + 1..text.len()])? }
+    cards.contest.Look { kind, worlds: std.num.parse_u64(text[at + 1..text.len()])?, focus }
 }
 
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
