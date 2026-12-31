@@ -83,7 +83,7 @@ pub struct DataConfig {
 pub fn play_deal(cfg: DataConfig, deal_no: u64) -> Vec<Decision>
 ```
 
-All the chance in deal `k` comes from one generator, `Xoshiro256.from_stream(seed, k)`. So any split of a range gives the same decisions. Use the standard rules. First `Deal4.random_fast`. With `.None` there's no pass (`.Hold`). With `.Rotate` the direction is `PassDirection.for_hand(k % 4)`: left, right, across, none. Each player passes what `heuristic_pass` says, or with `.Random` playouts, seats 0 to 3 in turn draw `random_pass`.
+All the chance in deal `k` comes from one generator, `Xoshiro256.from_stream(seed, 4294967296 + k)`. So any split of a range gives the same decisions, and no training deal is a contest deal: the contest's deal `k` is stream `k` of its seed. Use the standard rules. First `Deal4.random_fast`. With `.None` there's no pass (`.Hold`). With `.Rotate` the direction is `PassDirection.for_hand(k % 4)`: left, right, across, none. Each player passes what `heuristic_pass` says, or with `.Random` playouts, seats 0 to 3 in turn draw `random_pass`.
 
 **5. Which decisions are saved, and how the deal goes on.** On every turn, in this order, with that one generator:
 
@@ -438,7 +438,7 @@ test "data: a deal's decisions, against a replay from its own stream" {
         for deal_no in 40..56u64 {
             let got = play_deal(DataConfig { seed: 31, worlds: 6, passing, playout }, deal_no)
             let at: u64 = 0
-            let rng = cards.rng.Xoshiro256.from_stream(31, deal_no)
+            let rng = cards.rng.Xoshiro256.from_stream(31, 4_294_967_296 + deal_no)
             let dealt = cards.deal.Deal4.random_fast(mut rng)
             let turn: u64 = if passing == .None { 3 } else { deal_no % 4 }
             let st = cards.hearts.HeartsState.from_deal(dealt, dirs[turn], cards.hearts.HeartsRules.standard())
