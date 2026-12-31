@@ -1,0 +1,73 @@
+namespace cards.trialplay
+
+/// play NET DEALS SEED   |   play probe NET PROBE
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run() catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("malformed"); 2 }
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("bad number"); 2 }
+            std.NotFound { .. } => { std.sys.Stdio.eprintln("not in the file"); 2 }
+        }
+    }
+}
+
+priv fn show(name: str, r: cards.contest.SwappedPair) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = r.edge.mean()
+    let e = r.edge.std_error()
+    let elo = r.elo() ?? 0.0
+    let ee = r.elo_error() ?? 0.0
+    std.sys.Stdio.write_out("${name}: edge $m +/- $e points a hand, Elo $elo +/- $ee, deals ${r.edge.deals}\n")?
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let a = std.os.args()
+    if a.len() != 3 { return 2 }
+    if a[0] == "probe" {
+        let net = cards.contest.Net.load(std.sys.Fs.read(a[1])?)?
+        let file = std.sys.Fs.read(a[2])?
+        let xs = cards.contest.tensor(file, "x")?
+        let ls = cards.contest.tensor(file, "legal")?
+        let want = cards.contest.floats(cards.contest.tensor(file, "score")?)
+        let worst: f64 = 0.0
+        let n: u64 = 0
+        for r in 0..ls.len() / 13 {
+            let x: [u8; 525] = [0; 525]
+            for i in 0..525u64 { x[i] = xs[r * 525 + i] }
+            let legal = cards.core.CardSet.empty()
+            let k: u64 = 0
+            for i in 0..13u64 { if ls[r * 13 + i] < 52 { legal.insert(cards.core.Card.from_index_unchecked(ls[r * 13 + i])); k += 1 } }
+            let s = net.scores(x, legal)
+            for i in 0..k {
+                let d = s[i] - want[r * 13 + i].to_f64()
+                if d > worst { worst = d }
+                if -d > worst { worst = -d }
+                n += 1
+            }
+        }
+        std.sys.Stdio.write_out("probe: $n scores, largest difference $worst\n")?
+        return 0
+    }
+    let net = cards.contest.Net.load(std.sys.Fs.read(a[0])?)?
+    let deals = std.num.parse_u64(a[1])?
+    let seed = std.num.parse_u64(a[2])?
+    let t0 = std.perf.now_ns()
+    let h = cards.contest.net_contest(net, .None, .Heuristic, deals, seed)
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    show("net v heuristic", h)?
+    std.sys.Stdio.write_out("took $ms ms\n")?
+    for w in [5u64, 20, 100] {
+        let p: cards.contest.Player = .Simulating { worlds: w }
+        show("net v simulating:$w", cards.contest.net_contest(net, .None, p, deals, seed))?
+    }
+    let rules = cards.hearts.HeartsRules.standard()
+    let cfg = cards.contest.ContestConfig { deals: 2000, seed }
+    let five: cards.contest.Player = .Simulating { worlds: 5 }
+    let noisy: cards.contest.Player = .Noisy { one_in: 3 }
+    let same = cards.contest.net_contest(net, .Some(five), .Heuristic, 2000, seed) == cards.contest.swapped_pair(five, .Heuristic, cfg, rules)
+        && cards.contest.net_contest(net, .Some(noisy), five, 2000, seed) == cards.contest.swapped_pair(noisy, five, cfg, rules)
+    std.sys.Stdio.write_out("control, this loop equals the reviewed contest: $same\n")?
+    let sim: cards.contest.Player = .Simulating { worlds: 100 }
+    show("simulating:100 v heuristic", cards.contest.swapped_pair(sim, .Heuristic, cards.contest.ContestConfig { deals, seed }, rules))?
+    0
+}

@@ -1,0 +1,179 @@
+namespace cards.contest
+
+pub const WIDTH: u64 = 256
+
+/// The trial net. `a` and `b` are stored by input, so an input of 0 costs nothing; `c` by output.
+pub struct Net {
+    pub a: Vec<f32>
+    pub a0: Vec<f32>
+    pub b: Vec<f32>
+    pub b0: Vec<f32>
+    pub c: Vec<f32>
+    pub c0: Vec<f32>
+}
+
+/// The bytes of one tensor in a safetensors file.
+pub fn tensor(file: [u8], name: str) -> Vec<u8> fails { std.Malformed, std.NotFound } {
+    let r = std.bytes.Reader.new(file)
+    let n = r.u64_le() ?? 0
+    let head = std.text.from_utf8_slice(file[8..8 + n])?
+    let at = head.find("\"${name}\"")?
+    let open = head.find_from("\"data_offsets\":[", at)? + 16
+    let comma = head.find_from(",", open)?
+    let close = head.find_from("]", comma)?
+    let from: u64 = 0
+    let to: u64 = 0
+    for i in open..comma { from = from * 10 + (head.byte(i) - 48).to_u64() }
+    for i in comma + 1..close { to = to * 10 + (head.byte(i) - 48).to_u64() }
+    let out: Vec<u8> = Vec.with_capacity(to - from)
+    for i in 8 + n + from..8 + n + to { out.push(file[i]) }
+    out
+}
+
+pub fn floats(raw: Vec<u8>) -> Vec<f32> {
+    let r = std.bytes.Reader.new(raw)
+    let out: Vec<f32> = Vec.with_capacity(raw.len() / 4)
+    for _ in 0..raw.len() / 4 { out.push(f32.from_bits(r.u32_le() ?? 0)) }
+    out
+}
+
+priv fn turned(v: Vec<f32>, rows: u64, cols: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for c in 0..cols { for r in 0..rows { out.push(v[r * cols + c]) } }
+    out
+}
+
+pub fn Net.load(file: [u8]) -> Net fails { std.Malformed, std.NotFound } {
+    let a = floats(tensor(file, "l1.weight")?)
+    let b = floats(tensor(file, "l2.weight")?)
+    Net {
+        a: turned(a, WIDTH, 525),
+        a0: floats(tensor(file, "l1.bias")?),
+        b: turned(b, WIDTH, WIDTH),
+        b0: floats(tensor(file, "l2.bias")?),
+        c: floats(tensor(file, "l3.weight")?),
+        c0: floats(tensor(file, "l3.bias")?),
+    }
+}
+
+priv fn sigmoid(x: f64) -> f64 { 1.0 / (1.0 + (-x).exp()) }
+
+/// The edge the net expects from each legal card, lowest first.
+pub fn Net.scores(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [f64; 13] {
+    let h: [f32; 256] = [0.0f32; 256]
+    for j in 0..WIDTH { h[j] = net.a0[j] }
+    for i in 0..525u64 {
+        if x[i] == 0 { continue }
+        let v: f32 = x[i].to_f32() / 255.0f32
+        let col = net.a[i * WIDTH..(i + 1) * WIDTH]
+        for j in 0..WIDTH { h[j] += v * col[j] }
+    }
+    let g: [f32; 256] = [0.0f32; 256]
+    for j in 0..WIDTH { g[j] = net.b0[j] }
+    for i in 0..WIDTH {
+        if h[i] <= 0.0f32 { continue }
+        let v = h[i]
+        let col = net.b[i * WIDTH..(i + 1) * WIDTH]
+        for j in 0..WIDTH { g[j] += v * col[j] }
+    }
+    let out: [f64; 13] = [0.0; 13]
+    let taken: f64 = x[520].to_f64() / 9.0
+    let scan = legal
+    let row: u64 = 0
+    while scan.pop_lowest() is .Some(card) {
+        let o: [f64; 4] = [0.0; 4]
+        for q in 0..4u64 {
+            let at = card.index_u64() * 4 + q
+            let w = net.c[at * WIDTH..(at + 1) * WIDTH]
+            let sum: f32 = net.c0[at]
+            for j in 0..WIDTH { if g[j] > 0.0f32 { sum += g[j] * w[j] } }
+            o[q] = sum.to_f64()
+        }
+        let mine = o[0] * 26.0 + taken * (1.0 - sigmoid(o[3]))
+        out[row] = (26.0 - 4.0 * mine + 156.0 * sigmoid(o[2]) - 52.0 * sigmoid(o[3])) / 3.0
+        row += 1
+    }
+    out
+}
+
+pub fn Net.choose(net: Net, view: cards.hearts.HeartsView, legal: cards.core.CardSet) -> cards.core.Card {
+    if legal.len() < 2 { return legal.lowest() ?? cards.core.TWO_OF_CLUBS }
+    let s = net.scores(cards.trial.features(view, legal), legal)
+    let scan = legal
+    let best = scan.pop_lowest() ?? cards.core.TWO_OF_CLUBS
+    let top = s[0]
+    let row: u64 = 1
+    while scan.pop_lowest() is .Some(card) {
+        if s[row] > top {
+            top = s[row]
+            best = card
+        }
+        row += 1
+    }
+    best
+}
+
+priv struct NetJob {
+    first: u64
+    count: u64
+    seed: u64
+    other: Player
+    net: Net
+    stand_in: Option<Player>
+}
+
+/// The net in the seats of `mask`, `other` in the rest, on the contest's own chance rule.
+priv fn play_net(deal: cards.deal.Deal4, mask: u64, j: NetJob, chance: u64) -> [i16; 4] {
+    let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+    while st.phase == .Playing {
+        let seat = st.current_seat()
+        let rng = cards.rng.Xoshiro256.from_stream(chance, seat.index() * 13 + st.trick_no.to_u64())
+        let view = st.observation(seat)
+        let card = if (mask >> seat.index()) & 1 == 1 {
+            if j.stand_in is .Some(p) { p.choose(view, st.legal_moves(), mut rng) } else { j.net.choose(view, st.legal_moves()) }
+        } else {
+            j.other.choose(view, st.legal_moves(), mut rng)
+        }
+        st.apply_play_legal(card)
+    }
+    st.hand_scores()
+}
+
+priv fn run_net(j: NetJob) -> SwappedPair {
+    let edge = Edge { unit: 4 }
+    let wins = Edge { unit: 4 }
+    let masks: [u64; 3] = [3, 5, 9]
+    for k in j.first..j.first + j.count {
+        let (deal, chance) = make_deal(j.seed, k)
+        let e: i64 = 0
+        let w: i64 = 0
+        for g in 0..2u64 {
+            let m = if g == 0 { masks[k % 3] } else { 15 - masks[k % 3] }
+            let s = play_net(deal, m, j, chance)
+            let d: i64 = 0
+            for i in 0..4u64 { d += if (m >> i) & 1 == 1 { -s[i].to_i64() } else { s[i].to_i64() } }
+            e += d
+            w += if d > 0 { 2i64 } else if d == 0 { 1i64 } else { 0i64 }
+        }
+        edge.add(e)
+        wins.add(w)
+    }
+    SwappedPair { edge, wins }
+}
+
+/// With `stand_in`, that player takes the net's seats: the loop must then agree with `swapped_pair`.
+pub fn net_contest(net: Net, stand_in: Option<Player>, other: Player, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
+    let jobs: Vec<NetJob> = []
+    for i in 0..40u64 {
+        let copy = Net { a: net.a.clone(), a0: net.a0.clone(), b: net.b.clone(), b0: net.b0.clone(), c: net.c.clone(), c0: net.c0.clone() }
+        jobs.push(NetJob { first: i * deals / 40, count: (i + 1) * deals / 40 - i * deals / 40, seed, other, net: copy, stand_in })
+    }
+    let parts = std.tasks.par_map(jobs, { j => run_net(j) })
+    let edge = Edge { unit: 4 }
+    let wins = Edge { unit: 4 }
+    for p in parts {
+        edge = Edge.merge(edge, p.edge)
+        wins = Edge.merge(wins, p.wins)
+    }
+    SwappedPair { edge, wins }
+}

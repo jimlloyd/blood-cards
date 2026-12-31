@@ -1,0 +1,245 @@
+namespace cards.trial
+
+pub const N_IN: u64 = 525
+pub const N_OUT: u64 = 29
+
+@derive(Copy)
+pub struct Job {
+    pub first: u64
+    pub count: u64
+    pub seed: u64
+    pub worlds: u64
+}
+
+pub struct Part {
+    pub rows: u64
+    pub deal: std.bytes.Bytes
+    pub hand: std.bytes.Bytes
+    pub plays: std.bytes.Bytes
+    pub who: std.bytes.Bytes
+    pub legal: std.bytes.Bytes
+    pub counts: std.bytes.Bytes
+    pub input: std.bytes.Bytes
+}
+
+/// The chance, in 255ths, that each opponent holds `card`: an exact count of arrangements.
+priv fn holders(view: cards.hearts.HeartsView, card: cards.core.Card, total: u64) -> [u8; 3] {
+    let opps: [cards.core.Seat; 3] = [view.seat.next(), view.seat.partner(), view.seat.prev()]
+    let empty = cards.core.CardSet.empty()
+    let sizes: [u8; 3] = [0; 3]
+    let allowed: [cards.core.CardSet; 3] = [empty; 3]
+    let out: [u8; 3] = [0; 3]
+    for k in 0..3u64 {
+        let o = opps[k].index()
+        sizes[k] = view.hand_sizes[o]
+        let mask = cards.trick.allowed_cards_from_voids(view.voids[o])
+        if (view.penalty_only_trick1 & (1u8 << opps[k].to_u8())) != 0 {
+            mask = mask.intersect(cards.hearts.penalty_cards_set())
+        }
+        allowed[k] = mask
+    }
+    let pool = cards.core.CardSet.full_deck().difference(view.played).difference(view.hand).without_card(card)
+    for k in 0..3u64 {
+        if !allowed[k].contains(card) || sizes[k] == 0 { continue }
+        let fixed: [cards.core.CardSet; 3] = [empty; 3]
+        fixed[k] = cards.core.CardSet.singleton(card)
+        let n = cards.deal.UndeterminedSpace.build(pool, fixed, sizes, allowed).count_u64()
+        out[k] = (n.to_f64() * 255.0 / total.to_f64() + 0.5).to_u64().to_u8()
+    }
+    out
+}
+
+/// What the net sees: 52 cards by 10 columns, then 5 numbers for the hand. No-pass hands only.
+pub fn features(view: cards.hearts.HeartsView, legal: cards.core.CardSet) -> [u8; 525] {
+    let x: [u8; 525] = [0; 525]
+    let me = view.seat
+    let total = view.undetermined_space().count_u64()
+    let taken = view.taken_by[0].union(view.taken_by[1]).union(view.taken_by[2]).union(view.taken_by[3])
+    let known: [u8; 8] = [0; 8]
+    let cache: [[u8; 3]; 8] = [[0; 3]; 8]
+    let opps: [cards.core.Seat; 3] = [me.next(), me.partner(), me.prev()]
+    for id in 0..52u8 {
+        let c = cards.core.Card.from_index_unchecked(id)
+        let at = id.to_u64() * 10
+        if legal.contains(c) { x[at] = 255 }
+        if view.hand.contains(c) {
+            x[at + 1] = 255
+        } else if !view.played.contains(c) {
+            let key: u64 = 0
+            for k in 0..3u64 {
+                let o = opps[k]
+                let ok = !cards.trick.is_marked_void(view.voids[o.index()], c.suit())
+                    && ((view.penalty_only_trick1 & (1u8 << o.to_u8())) == 0 || cards.hearts.card_points(c) > 0)
+                if ok { key |= 1u64 << k }
+            }
+            if known[key] == 0 {
+                cache[key] = holders(view, c, total)
+                known[key] = 1
+            }
+            for k in 0..3u64 { x[at + 2 + k] = cache[key][k] }
+        }
+        if !taken.contains(c) { x[at + 9] = if cards.hearts.card_points(c) == 13 { 255 } else { cards.hearts.card_points(c) * 20 } }
+    }
+    for i in 0..view.trick.count {
+        if view.trick.card_at(i) is .Some(c) {
+            let s = view.trick.leader.advance(i)
+            for k in 0..3u64 {
+                if opps[k] == s { x[c.index_u64() * 10 + 5 + k] = 255 }
+            }
+        }
+    }
+    if view.trick.current_winner_card() is .Some(c) { x[c.index_u64() * 10 + 8] = 255 }
+    x[520] = view.points_taken[me.index()] * 9
+    for k in 0..3u64 { x[521 + k] = view.points_taken[opps[k].index()] * 9 }
+    if view.hearts_broken { x[524] = 255 }
+    x
+}
+
+/// Counts per legal card (row = place in the legal cards, lowest first): 0..=26 how many worlds ended
+/// with me on that many points and nobody else shooting the moon; 27 someone else did; 28 I won this trick.
+priv fn count_outcomes(
+    view: cards.hearts.HeartsView,
+    legal: cards.core.CardSet,
+    worlds: u64,
+    mut rng: cards.rng.Xoshiro256,
+) -> [[u16; 29]; 13] {
+    let out: [[u16; 29]; 13] = [[0; 29]; 13]
+    let space = view.undetermined_space()
+    let count = space.count_u64()
+    let every = count <= worlds
+    let n: u64 = if every { count } else { worlds }
+    let me = view.seat.index()
+    for id in 0..n {
+        let hands = if every {
+            space.unrank_u64_unchecked(id)
+        } else {
+            let (h, _) = space.sample(mut rng)
+            h
+        }
+        let world = view.world(hands, mut rng)
+        let scan = legal
+        let row: u64 = 0
+        while scan.pop_lowest() is .Some(card) {
+            let game = world.clone()
+            game.apply_play_legal(card)
+            let _ = cards.hearts.play_hand_heuristic(mut game)
+            let other_moon = false
+            for s in 0..4u64 {
+                if s != me && game.points_taken[s] == 26 { other_moon = true }
+            }
+            if other_moon { out[row][27] += 1 } else { out[row][game.points_taken[me].to_u64()] += 1 }
+            if game.taken_by[me].contains(card) { out[row][28] += 1 }
+            row += 1
+        }
+    }
+    out
+}
+
+/// Three times the others' average less mine, summed over the worlds counted in `row`.
+priv fn score3(row: [u16; 29]) -> i64 {
+    let sum: i64 = 0
+    for p in 0..26u64 { sum += row[p].to_i64() * (26 - 4 * p.to_i64()) }
+    sum + row[26].to_i64() * 78 - row[27].to_i64() * 26
+}
+
+pub fn make_part(j: Job) -> Part {
+    let p = Part {
+        rows: 0,
+        deal: std.bytes.Bytes.new(),
+        hand: std.bytes.Bytes.new(),
+        plays: std.bytes.Bytes.new(),
+        who: std.bytes.Bytes.new(),
+        legal: std.bytes.Bytes.new(),
+        counts: std.bytes.Bytes.new(),
+        input: std.bytes.Bytes.new(),
+    }
+    let rules = cards.hearts.HeartsRules.standard()
+    for k in j.first..j.first + j.count {
+        let rng = cards.rng.Xoshiro256.from_stream(j.seed, k)
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        let st = cards.hearts.HeartsState.single_hand(deal, rules)
+        let plays: [u8; 52] = [255; 52]
+        let n_plays: u64 = 0
+        while st.phase == .Playing {
+            let seat = st.current_seat()
+            let legal = st.legal_moves()
+            let view = st.observation(seat)
+            let how = rng.below_u64(10)
+            let card = cards.hearts.heuristic_play(view, legal)
+            if legal.len() >= 2 {
+                let counts = count_outcomes(view, legal, j.worlds, mut rng)
+                p.rows += 1
+                p.deal.push_u32_le(k.to_u32())
+                let scan = deal.hands[seat.index()]
+                while scan.pop_lowest() is .Some(c) { p.hand.push_byte(c.index()) }
+                p.plays.push_bytes(plays)
+                p.who.push_byte(seat.to_u8())
+                let lscan = legal
+                let best_sum: i64 = -1_000_000_000
+                for row in 0..13u64 {
+                    if lscan.pop_lowest() is .Some(c) {
+                        p.legal.push_byte(c.index())
+                        let s = score3(counts[row])
+                        if s > best_sum {
+                            best_sum = s
+                            if how >= 5 { card = c }
+                        }
+                    } else {
+                        p.legal.push_byte(255)
+                    }
+                    for q in 0..29u64 { p.counts.push_u16_le(counts[row][q]) }
+                }
+                let x = features(view, legal)
+                p.input.push_bytes(x)
+            }
+            if how == 0 { card = cards.hearts.random_play(legal, mut rng) }
+            plays[n_plays] = card.index()
+            n_plays += 1
+            st.apply_play_legal(card)
+        }
+    }
+    p
+}
+
+/// Header entries in a fixed order, so the same numbers give the same bytes.
+priv fn entry(name: str, dtype: str, shape: str, from: u64, to: u64) -> str {
+    "\"${name}\":{\"dtype\":\"${dtype}\",\"shape\":[${shape}],\"data_offsets\":[${from},${to}]}"
+}
+
+priv fn header(body: str) -> std.bytes.Bytes {
+    let text = "{${body}}"
+    while text.len() % 8 != 0 { text.push(" ") }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(text.len())
+    out.push_str(text)
+    out
+}
+
+pub fn write_files(facts: str, inputs: str, parts: Vec<Part>, meta: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for p in parts { n += p.rows }
+    let at: u64 = 0
+    let body = "\"__metadata__\":{${meta}}"
+    let names: [str; 6] = ["counts", "deal", "hand", "legal", "plays", "seat"]
+    let types: [str; 6] = ["U16", "U32", "U8", "U8", "U8", "U8"]
+    let shapes: [str; 6] = ["$n,13,29", "$n", "$n,13", "$n,13", "$n,52", "$n"]
+    let sizes: [u64; 6] = [754, 4, 13, 13, 52, 1]
+    for i in 0..6u64 {
+        let e = entry(names[i], types[i], shapes[i], at, at + sizes[i] * n)
+        body.push(",")
+        body.push(e)
+        at += sizes[i] * n
+    }
+    let out = header(body)
+    for p in parts { out.push_bytes(p.counts) }
+    for p in parts { out.push_bytes(p.deal) }
+    for p in parts { out.push_bytes(p.hand) }
+    for p in parts { out.push_bytes(p.legal) }
+    for p in parts { out.push_bytes(p.plays) }
+    for p in parts { out.push_bytes(p.who) }
+    std.sys.Fs.write(facts, out.into_vec())?
+    let e = entry("input", "U8", "$n,525", 0, 525 * n)
+    let inp = header("\"__metadata__\":{${meta}},${e}")
+    for p in parts { inp.push_bytes(p.input) }
+    std.sys.Fs.write(inputs, inp.into_vec())?
+}

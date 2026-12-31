@@ -61,13 +61,13 @@ pub struct Edge {
     pub sum_sq: i64 = 0
 }
 
-priv fn Edge.add(mut e: Edge, x: i64) {
+pub fn Edge.add(mut e: Edge, x: i64) {
     e.deals += 1
     e.sum += x
     e.sum_sq += x * x
 }
 
-priv fn Edge.merge(a: Edge, b: Edge) -> Edge {
+pub fn Edge.merge(a: Edge, b: Edge) -> Edge {
     Edge {
         deals: a.deals + b.deals,
         unit: a.unit,
@@ -156,7 +156,7 @@ priv struct ContestChunk {
     rules: cards.hearts.HeartsRules
 }
 
-priv fn make_deal(seed: u64, deal_no: u64) -> (cards.deal.Deal4, u64) {
+pub fn make_deal(seed: u64, deal_no: u64) -> (cards.deal.Deal4, u64) {
     let rng = cards.rng.Xoshiro256.from_stream(seed, deal_no)
     let deal = cards.deal.Deal4.random_fast(mut rng)
     let chance_seed = rng.next_u64()
