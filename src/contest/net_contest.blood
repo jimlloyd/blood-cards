@@ -210,8 +210,9 @@ pub struct Look {
     pub focus: bool = false
 }
 
-/// My edge in points (the others' average less mine) for `game`, with my card already played.
-priv fn worth(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat, kind: LookKind) -> f64 {
+/// My edge in points (the others' average less mine) for `game`, with my card already played. Where the hand is stopped
+/// early, `net` still chooses the card; with a `judge`, that net says what the card is worth.
+priv fn worth(net: Net, judge: Option<Net>, start: cards.hearts.HeartsState, me: cards.core.Seat, kind: LookKind) -> f64 {
     let game = start.clone()
     while game.phase == .Playing {
         let seat = game.current_seat()
@@ -220,10 +221,11 @@ priv fn worth(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat, ki
         if legal.len() >= 2 {
             let view = game.observation(seat)
             if seat == me && kind != .FullNet && kind != .FullRule {
-                let s = net.scores(cards.trial.features(view, legal), legal)
-                let top = s[0]
-                for i in 1..legal.len().to_u64() { if s[i] > top { top = s[i] } }
-                return top
+                let x = cards.trial.features(view, legal)
+                let s = net.scores(x, legal)
+                let best: u64 = 0
+                for i in 1..legal.len().to_u64() { if s[i] > s[best] { best = i } }
+                return if judge is .Some(other) { other.scores(x, legal)[best] } else { s[best] }
             }
             card = if kind == .ShortRule || kind == .FullRule { cards.hearts.heuristic_play(view, legal) } else { net.choose(view, legal) }
         }
@@ -237,6 +239,7 @@ priv fn worth(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat, ki
 /// The net's choice after looking at `look.worlds` arrangements of the hidden cards (all of them if fewer).
 pub fn Net.look_choose(
     net: Net,
+    judge: Option<Net>,
     look: Look,
     view: cards.hearts.HeartsView,
     legal: cards.core.CardSet,
@@ -246,7 +249,7 @@ pub fn Net.look_choose(
     let space = view.undetermined_space()
     let every = space.count_u64() <= look.worlds
     let n: u64 = if every { space.count_u64() } else { look.worlds }
-    if look.focus && !every && legal.len() > 2 { return net.focus_choose(look, view, legal, mut rng) }
+    if look.focus && !every && legal.len() > 2 { return net.focus_choose(judge, look, view, legal, mut rng) }
     let totals: [f64; 13] = [0.0; 13]
     for id in 0..n {
         let hands = if every {
@@ -261,7 +264,7 @@ pub fn Net.look_choose(
         while scan.pop_lowest() is .Some(card) {
             let game = world.clone()
             game.apply_play_legal(card)
-            totals[row] += worth(net, game, view.seat, look.kind)
+            totals[row] += worth(net, judge, game, view.seat, look.kind)
             row += 1
         }
     }
@@ -284,6 +287,7 @@ pub fn Net.look_choose(
 /// still in, which all meet the same worlds. The worse half goes after each round.
 priv fn Net.focus_choose(
     net: Net,
+    judge: Option<Net>,
     look: Look,
     view: cards.hearts.HeartsView,
     legal: cards.core.CardSet,
@@ -310,7 +314,7 @@ priv fn Net.focus_choose(
             while scan.pop_lowest() is .Some(card) {
                 let game = world.clone()
                 game.apply_play_legal(card)
-                totals[card.index_u64()] += worth(net, game, view.seat, look.kind)
+                totals[card.index_u64()] += worth(net, judge, game, view.seat, look.kind)
             }
         }
         for _ in 0..m / 2 {
@@ -333,6 +337,8 @@ priv struct NetJob {
     net: Net
     stand_in: Option<Player>
     rival: Option<Net>
+    /// Says what the net's cards are worth where a simulated hand stops early.
+    judge: Option<Net>
     look: Look
     rival_look: Look
 }
@@ -345,9 +351,9 @@ priv fn play_net(deal: cards.deal.Deal4, mask: u64, j: NetJob, chance: u64) -> [
         let rng = cards.rng.Xoshiro256.from_stream(chance, seat.index() * 13 + st.trick_no.to_u64())
         let view = st.observation(seat)
         let card = if (mask >> seat.index()) & 1 == 1 {
-            if j.stand_in is .Some(p) { p.choose(view, st.legal_moves(), mut rng) } else { j.net.look_choose(j.look, view, st.legal_moves(), mut rng) }
+            if j.stand_in is .Some(p) { p.choose(view, st.legal_moves(), mut rng) } else { j.net.look_choose(j.judge, j.look, view, st.legal_moves(), mut rng) }
         } else if j.rival is .Some(r) {
-            r.look_choose(j.rival_look, view, st.legal_moves(), mut rng)
+            r.look_choose(.None, j.rival_look, view, st.legal_moves(), mut rng)
         } else {
             j.other.choose(view, st.legal_moves(), mut rng)
         }
@@ -380,21 +386,22 @@ priv fn run_net(j: NetJob) -> SwappedPair {
 
 /// With `stand_in`, that player takes the net's seats: the loop must then agree with `swapped_pair`.
 pub fn net_contest(net: Net, stand_in: Option<Player>, other: Player, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
-    contest_of(net, stand_in, other, .None, Look {}, Look {}, deals, seed)
+    contest_of(net, stand_in, other, .None, .None, Look {}, Look {}, deals, seed)
 }
 
 /// Two nets against each other.
 pub fn net_v_net(net: Net, rival: Net, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
-    contest_of(net, .None, .Heuristic, .Some(rival.duplicate()), Look {}, Look {}, deals, seed)
+    contest_of(net, .None, .Heuristic, .Some(rival.duplicate()), .None, Look {}, Look {}, deals, seed)
 }
 
 /// A net that looks ahead against a net that may, or against another player when there is no rival.
-pub fn look_contest(net: Net, look: Look, rival: Option<Net>, rival_look: Look, other: Player, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
-    contest_of(net, .None, other, rival, look, rival_look, deals, seed)
+pub fn look_contest(net: Net, judge: Option<Net>, look: Look, rival: Option<Net>, rival_look: Look, other: Player, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
+    contest_of(net, .None, other, rival, judge, look, rival_look, deals, seed)
 }
 
-/// Nanoseconds a decision, and decisions, for `look` on the choices of `deals` heuristic hands, one thread.
-pub fn time_look(net: Net, look: Look, other: Option<Player>, deals: u64, seed: u64) -> (u64, u64) {
+/// Nanoseconds a decision, and decisions, for `look` on the choices of `deals` hands, one thread. The heuristic plays the hands,
+/// or the net does with `own`.
+pub fn time_look(net: Net, own: bool, look: Look, other: Option<Player>, deals: u64, seed: u64) -> (u64, u64) {
     let views: Vec<cards.hearts.HeartsView> = []
     let legals: Vec<cards.core.CardSet> = []
     for k in 0..deals {
@@ -404,14 +411,14 @@ pub fn time_look(net: Net, look: Look, other: Option<Player>, deals: u64, seed: 
             let view = st.observation(st.current_seat())
             let legal = st.legal_moves()
             if legal.len() >= 2 { views.push(view.clone()); legals.push(legal) }
-            st.apply_play_legal(cards.hearts.heuristic_play(view, legal))
+            st.apply_play_legal(if own { net.choose(view, legal) } else { cards.hearts.heuristic_play(view, legal) })
         }
     }
     let rng = cards.rng.Xoshiro256.from_seed(seed)
     let acc: u64 = 0
     let t0 = std.perf.now_ns()
     for i in 0..views.len() {
-        let c = if other is .Some(p) { p.choose(views[i], legals[i], mut rng) } else { net.look_choose(look, views[i], legals[i], mut rng) }
+        let c = if other is .Some(p) { p.choose(views[i], legals[i], mut rng) } else { net.look_choose(.None, look, views[i], legals[i], mut rng) }
         acc += c.index_u64()
     }
     let took = std.perf.now_ns() - t0
@@ -419,12 +426,13 @@ pub fn time_look(net: Net, look: Look, other: Option<Player>, deals: u64, seed: 
     if acc == 0 { (0, views.len()) } else { (took / views.len(), views.len()) }
 }
 
-priv fn contest_of(net: Net, stand_in: Option<Player>, other: Player, rival: Option<Net>, look: Look, rival_look: Look, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
+priv fn contest_of(net: Net, stand_in: Option<Player>, other: Player, rival: Option<Net>, judge: Option<Net>, look: Look, rival_look: Look, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
     let jobs: Vec<NetJob> = []
     for i in 0..40u64 {
         let copy = net.duplicate()
         let their = if rival is .Some(r) { Option<Net>.Some(r.duplicate()) } else { Option<Net>.None }
-        jobs.push(NetJob { first: i * deals / 40, count: (i + 1) * deals / 40 - i * deals / 40, seed, other, net: copy, stand_in, rival: their, look, rival_look })
+        let says = if judge is .Some(w) { Option<Net>.Some(w.duplicate()) } else { Option<Net>.None }
+        jobs.push(NetJob { first: i * deals / 40, count: (i + 1) * deals / 40 - i * deals / 40, seed, other, net: copy, stand_in, rival: their, judge: says, look, rival_look })
     }
     let parts = std.tasks.par_map(jobs, { j => run_net(j) })
     let edge = Edge { unit: 4 }
@@ -479,7 +487,7 @@ pub fn stop_errors(net: Net, first: u64, deals: u64, seed: u64, worlds: u64) -> 
                             if each.pop_lowest() is .Some(c) {
                                 let end = game.clone()
                                 end.apply_play_legal(c)
-                                let e = s[i] - worth(net, end, me, .FullNet)
+                                let e = s[i] - worth(net, .None, end, me, .FullNet)
                                 all += e
                                 if i == best { top = e }
                             }

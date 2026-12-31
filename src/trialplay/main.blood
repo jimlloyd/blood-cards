@@ -52,16 +52,37 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
         let seed = std.num.parse_u64(a[6])?
         let t0 = std.perf.now_ns()
         let r = if a[3] == "sim" {
-            cards.contest.look_contest(one, how, .None, cards.contest.Look {}, .Simulating { worlds: std.num.parse_u64(a[4])? }, deals, seed)
+            cards.contest.look_contest(one, .None, how, .None, cards.contest.Look {}, .Simulating { worlds: std.num.parse_u64(a[4])? }, deals, seed)
         } else if a[3] == "heuristic" {
-            cards.contest.look_contest(one, how, .None, cards.contest.Look {}, .Heuristic, deals, seed)
+            cards.contest.look_contest(one, .None, how, .None, cards.contest.Look {}, .Heuristic, deals, seed)
         } else {
             let two = cards.contest.Net.load(std.sys.Fs.read(a[3])?)?
-            cards.contest.look_contest(one, how, .Some(two), look_of(a[4])?, .Heuristic, deals, seed)
+            cards.contest.look_contest(one, .None, how, .Some(two), look_of(a[4])?, .Heuristic, deals, seed)
         }
         let ms = (std.perf.now_ns() - t0) / 1_000_000
         show("${a[2]} v ${a[3]} ${a[4]}", r)?
         std.sys.Stdio.write_out("took $ms ms\n")?
+        return 0
+    }
+    // judged NET JUDGE HOW NET HOW DEALS SEED: the first net's simulated hands are valued by JUDGE where they stop
+    if a.len() == 8 && a[0] == "judged" {
+        let one = cards.contest.Net.load(std.sys.Fs.read(a[1])?)?
+        let judge = cards.contest.Net.load(std.sys.Fs.read(a[2])?)?
+        let two = cards.contest.Net.load(std.sys.Fs.read(a[4])?)?
+        let t0 = std.perf.now_ns()
+        let r = cards.contest.look_contest(one, .Some(judge), look_of(a[3])?, .Some(two), look_of(a[5])?, .Heuristic, std.num.parse_u64(a[6])?, std.num.parse_u64(a[7])?)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000
+        show("${a[3]} judged by ${a[2]} v ${a[4]} ${a[5]}", r)?
+        std.sys.Stdio.write_out("took $ms ms\n")?
+        return 0
+    }
+    // labels NET HOW DEALS SEED: one thread, the time to label every choice of a hand the net plays
+    if a.len() == 5 && a[0] == "labels" {
+        let net = cards.contest.Net.load(std.sys.Fs.read(a[1])?)?
+        let deals = std.num.parse_u64(a[3])?
+        let (ns, n) = cards.contest.time_look(net, true, look_of(a[2])?, .None, deals, std.num.parse_u64(a[4])?)
+        let each = (ns * n).to_f64() / deals.to_f64() / 1e9
+        std.sys.Stdio.write_out("${a[2]}: ${ns / 1000} us a decision, $n decisions in $deals deals, $each s a deal, ${3600.0 / each} deals an hour a thread\n")?
         return 0
     }
     // time NET DEALS SEED: one thread, microseconds a decision
@@ -70,11 +91,11 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
         let deals = std.num.parse_u64(a[2])?
         let seed = std.num.parse_u64(a[3])?
         for how in ["plain", "short:8", "shortrule:8", "full:8", "short:100", "shortrule:100", "full:100"] {
-            let (ns, n) = cards.contest.time_look(net, look_of(how)?, .None, deals, seed)
+            let (ns, n) = cards.contest.time_look(net, false, look_of(how)?, .None, deals, seed)
             std.sys.Stdio.write_out("$how: ${ns / 1000} us a decision, $n decisions\n")?
         }
         for w in [8u64, 100] {
-            let (ns, n) = cards.contest.time_look(net, cards.contest.Look {}, .Some(.Simulating { worlds: w }), deals, seed)
+            let (ns, n) = cards.contest.time_look(net, false, cards.contest.Look {}, .Some(.Simulating { worlds: w }), deals, seed)
             std.sys.Stdio.write_out("heuristic play-out:$w: ${ns / 1000} us a decision, $n decisions\n")?
         }
         return 0
