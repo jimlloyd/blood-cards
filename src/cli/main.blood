@@ -187,7 +187,7 @@ priv fn parse_args(args: Vec<str>) -> CliOpts fails { CliError } {
             if val.len() == 0 {
                 fail CliError { msg: "invalid --out (must not be empty)" }
             }
-            opts.out_prefix = .Some(val)
+            opts.out_prefix = .Some(val.clone())
         } else if a == "--trials" {
             opts.trials = std.num.parse_u64(val) catch {
                 std.Malformed { .. } => fail CliError { msg: "invalid --trials '$val'" }
@@ -361,8 +361,10 @@ priv fn run_data(
             std.sys.Stdio.eprintln("cards: $msg")
             return 2
         }
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("cards: failed to write ${facts_path} or ${input_path}")
+        std.sys.IoError { kind, path } => {
+            let why = kind.message()
+            let at = if path.is_empty() { "$facts_path or $input_path" } else { path }
+            std.sys.Stdio.eprintln("cards: can't write $at: $why")
             return 1
         }
     }

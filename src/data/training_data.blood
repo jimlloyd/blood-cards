@@ -115,9 +115,7 @@ pub fn play_deal(cfg: DataConfig, deal_no: u64) -> Vec<Decision> {
         } else {
             legal.lowest() ?? cards.core.TWO_OF_CLUBS
         }
-        plays.push(card) catch {
-            cards.core.ListFull { .. } => {}
-        }
+        plays.push(card) ?? ()
         state.apply_play_legal(card)
     }
 
@@ -301,18 +299,6 @@ priv fn build_header(json: str, reserved: u64) -> Vec<u8> {
     out
 }
 
-priv fn write_chunk_at(
-    path: str,
-    offset: u64,
-    data: Vec<u8>,
-) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let n: u64 = data.len()
-    if n > 0 {
-        std.sys.Fs.write_at(path, offset, data)?
-    }
-    offset + n
-}
-
 /// Generates Hearts training data for `cfg` in parallel batches and writes safetensors files
 /// to `facts_path` and `input_path`, returning the total number of saved decisions.
 pub fn write_data(cfg: DataConfig, facts_path: str, input_path: str) -> u64
@@ -320,10 +306,12 @@ pub fn write_data(cfg: DataConfig, facts_path: str, input_path: str) -> u64
 {
     cfg.check()?
 
-    std.sys.Fs.write(facts_path, zeros(8 + FACTS_HEADER_LEN))?
-    std.sys.Fs.write(input_path, zeros(8 + INPUT_HEADER_LEN))?
-    let facts_off: u64 = 8 + FACTS_HEADER_LEN
-    let input_off: u64 = 8 + INPUT_HEADER_LEN
+    let facts = std.sys.Fs.open(facts_path, .Truncate)?
+    defer std.sys.Fs.close(move facts)?
+    let input = std.sys.Fs.open(input_path, .Truncate)?
+    defer std.sys.Fs.close(move input)?
+    std.sys.Fs.write_all(facts, zeros(8 + FACTS_HEADER_LEN))?
+    std.sys.Fs.write_all(input, zeros(8 + INPUT_HEADER_LEN))?
 
     let cap: u64 = if cfg.deals <= 12_000 { cfg.deals * 44 } else { 500_000 }
     let deal_buf: Vec<u8> = Vec.with_capacity(cap * 4)
@@ -355,8 +343,8 @@ pub fn write_data(cfg: DataConfig, facts_path: str, input_path: str) -> u64
         let partials = std.tasks.par_map(jobs, { j => run_deal_chunk(j) })
         for p in partials {
             if p.rows > 0 {
-                facts_off = write_chunk_at(facts_path, facts_off, p.counts)?
-                input_off = write_chunk_at(input_path, input_off, p.input)?
+                std.sys.Fs.write_all(facts, p.counts)?
+                std.sys.Fs.write_all(input, p.input)?
                 deal_buf.append_copy(p.deal)
                 seat_buf.append_copy(p.seat)
                 leader_buf.append_copy(p.leader)
@@ -372,20 +360,20 @@ pub fn write_data(cfg: DataConfig, facts_path: str, input_path: str) -> u64
         done_deals += batch_n
     }
 
-    facts_off = write_chunk_at(facts_path, facts_off, deal_buf)?
-    facts_off = write_chunk_at(facts_path, facts_off, seat_buf)?
-    facts_off = write_chunk_at(facts_path, facts_off, leader_buf)?
-    facts_off = write_chunk_at(facts_path, facts_off, hand_buf)?
-    facts_off = write_chunk_at(facts_path, facts_off, passed_buf)?
-    facts_off = write_chunk_at(facts_path, facts_off, received_buf)?
-    facts_off = write_chunk_at(facts_path, facts_off, pass_dir_buf)?
-    facts_off = write_chunk_at(facts_path, facts_off, legal_buf)?
-    let _ = write_chunk_at(facts_path, facts_off, plays_buf)?
+    std.sys.Fs.write_all(facts, deal_buf)?
+    std.sys.Fs.write_all(facts, seat_buf)?
+    std.sys.Fs.write_all(facts, leader_buf)?
+    std.sys.Fs.write_all(facts, hand_buf)?
+    std.sys.Fs.write_all(facts, passed_buf)?
+    std.sys.Fs.write_all(facts, received_buf)?
+    std.sys.Fs.write_all(facts, pass_dir_buf)?
+    std.sys.Fs.write_all(facts, legal_buf)?
+    std.sys.Fs.write_all(facts, plays_buf)?
 
     let meta = metadata_json(cfg)
     let facts_header = build_header(facts_header_json(meta, total_rows), FACTS_HEADER_LEN)
     let input_header = build_header(input_header_json(meta, total_rows), INPUT_HEADER_LEN)
-    std.sys.Fs.write_at(facts_path, 0, facts_header)?
-    std.sys.Fs.write_at(input_path, 0, input_header)?
+    let _ = std.sys.Fs.write_at(facts, 0, facts_header)?
+    let _ = std.sys.Fs.write_at(input, 0, input_header)?
     total_rows
 }
