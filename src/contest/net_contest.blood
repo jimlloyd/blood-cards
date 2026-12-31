@@ -1,9 +1,11 @@
 namespace cards.contest
 
-pub const WIDTH: u64 = 256
+/// The widest net that can be played. The width itself is read from the file.
+pub const MAX_WIDTH: u64 = 1024
 
 /// The trial net. `a` and `b` are stored by input, so an input of 0 costs nothing; `c` by output.
 pub struct Net {
+    pub width: u64
     pub a: Vec<f32>
     pub a0: Vec<f32>
     pub b: Vec<f32>
@@ -46,10 +48,16 @@ priv fn turned(v: Vec<f32>, rows: u64, cols: u64) -> Vec<f32> {
 pub fn Net.load(file: [u8]) -> Net fails { std.Malformed, std.NotFound } {
     let a = floats(tensor(file, "l1.weight")?)
     let b = floats(tensor(file, "l2.weight")?)
+    let a0 = floats(tensor(file, "l1.bias")?)
+    let width = a0.len()
+    if width == 0 || width > MAX_WIDTH || a.len() != width * 525 || b.len() != width * width {
+        fail std.Malformed { at: 0 }
+    }
     Net {
-        a: turned(a, WIDTH, 525),
-        a0: floats(tensor(file, "l1.bias")?),
-        b: turned(b, WIDTH, WIDTH),
+        width,
+        a: turned(a, width, 525),
+        a0,
+        b: turned(b, width, width),
         b0: floats(tensor(file, "l2.bias")?),
         c: floats(tensor(file, "l3.weight")?),
         c0: floats(tensor(file, "l3.bias")?),
@@ -60,21 +68,22 @@ priv fn sigmoid(x: f64) -> f64 { 1.0 / (1.0 + (-x).exp()) }
 
 /// The edge the net expects from each legal card, lowest first.
 pub fn Net.scores(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [f64; 13] {
-    let h: [f32; 256] = [0.0f32; 256]
-    for j in 0..WIDTH { h[j] = net.a0[j] }
+    let width = net.width
+    let h: [f32; 1024] = [0.0f32; 1024]
+    for j in 0..width { h[j] = net.a0[j] }
     for i in 0..525u64 {
         if x[i] == 0 { continue }
         let v: f32 = x[i].to_f32() / 255.0f32
-        let col = net.a[i * WIDTH..(i + 1) * WIDTH]
-        for j in 0..WIDTH { h[j] += v * col[j] }
+        let col = net.a[i * width..(i + 1) * width]
+        for j in 0..width { h[j] += v * col[j] }
     }
-    let g: [f32; 256] = [0.0f32; 256]
-    for j in 0..WIDTH { g[j] = net.b0[j] }
-    for i in 0..WIDTH {
+    let g: [f32; 1024] = [0.0f32; 1024]
+    for j in 0..width { g[j] = net.b0[j] }
+    for i in 0..width {
         if h[i] <= 0.0f32 { continue }
         let v = h[i]
-        let col = net.b[i * WIDTH..(i + 1) * WIDTH]
-        for j in 0..WIDTH { g[j] += v * col[j] }
+        let col = net.b[i * width..(i + 1) * width]
+        for j in 0..width { g[j] += v * col[j] }
     }
     let out: [f64; 13] = [0.0; 13]
     let taken: f64 = x[520].to_f64() / 9.0
@@ -84,9 +93,9 @@ pub fn Net.scores(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [f64; 13
         let o: [f64; 4] = [0.0; 4]
         for q in 0..4u64 {
             let at = card.index_u64() * 4 + q
-            let w = net.c[at * WIDTH..(at + 1) * WIDTH]
+            let w = net.c[at * width..(at + 1) * width]
             let sum: f32 = net.c0[at]
-            for j in 0..WIDTH { if g[j] > 0.0f32 { sum += g[j] * w[j] } }
+            for j in 0..width { if g[j] > 0.0f32 { sum += g[j] * w[j] } }
             o[q] = sum.to_f64()
         }
         let mine = o[0] * 26.0 + taken * (1.0 - sigmoid(o[3]))
@@ -165,7 +174,7 @@ priv fn run_net(j: NetJob) -> SwappedPair {
 pub fn net_contest(net: Net, stand_in: Option<Player>, other: Player, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
     let jobs: Vec<NetJob> = []
     for i in 0..40u64 {
-        let copy = Net { a: net.a.clone(), a0: net.a0.clone(), b: net.b.clone(), b0: net.b0.clone(), c: net.c.clone(), c0: net.c0.clone() }
+        let copy = Net { width: net.width, a: net.a.clone(), a0: net.a0.clone(), b: net.b.clone(), b0: net.b0.clone(), c: net.c.clone(), c0: net.c0.clone() }
         jobs.push(NetJob { first: i * deals / 40, count: (i + 1) * deals / 40 - i * deals / 40, seed, other, net: copy, stand_in })
     }
     let parts = std.tasks.par_map(jobs, { j => run_net(j) })

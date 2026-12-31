@@ -72,7 +72,8 @@ uv run --python 3.12 --with torch --with safetensors --with numpy python trial/t
 trial/data/play trial/data/mine.safetensors 1000 5
 ```
 
-The 2 is how many passes to make over the data, and 256 is the net's width. Add
+The 2 is how many passes to make over the data, and 256 is the net's width, up to
+1024. Add
 `mps` at the end of the first line to use the Mac's GPU. Two passes over 10,000
 deals gave a net that beats the heuristic player by about 2.2 points a hand;
 yours will differ a little. The net in step 2 had eight passes over 40,000.
