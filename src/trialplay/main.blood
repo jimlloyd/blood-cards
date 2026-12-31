@@ -20,6 +20,19 @@ priv fn show(name: str, r: cards.contest.SwappedPair) needs { std.sys.Stdio } fa
     std.sys.Stdio.write_out("${name}: edge $m +/- $e points a hand, Elo $elo +/- $ee, deals ${r.edge.deals}\n")?
 }
 
+/// plain | short:W | shortrule:W | full:W
+priv fn look_of(text: str) -> cards.contest.Look fails { std.Malformed, std.Overflow } {
+    if text == "plain" { return cards.contest.Look {} }
+    let at = text.find(":") ?? 0
+    let kind: cards.contest.LookKind = match text[0..at] {
+        "short" => .ShortNet
+        "shortrule" => .ShortRule
+        "full" => .FullNet
+        _ => fail std.Malformed { at: 0 }
+    }
+    cards.contest.Look { kind, worlds: std.num.parse_u64(text[at + 1..text.len()])? }
+}
+
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
     let a = std.os.args()
     let rules = cards.hearts.HeartsRules.standard()
@@ -27,6 +40,41 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
         let one = cards.contest.Net.load(std.sys.Fs.read(a[1])?)?
         let two = cards.contest.Net.load(std.sys.Fs.read(a[2])?)?
         show("first net v second", cards.contest.net_v_net(one, two, std.num.parse_u64(a[3])?, std.num.parse_u64(a[4])?))?
+        return 0
+    }
+    // look NET HOW NET|sim|heuristic HOW|WORLDS DEALS SEED
+    if a.len() == 7 && a[0] == "look" {
+        let one = cards.contest.Net.load(std.sys.Fs.read(a[1])?)?
+        let how = look_of(a[2])?
+        let deals = std.num.parse_u64(a[5])?
+        let seed = std.num.parse_u64(a[6])?
+        let t0 = std.perf.now_ns()
+        let r = if a[3] == "sim" {
+            cards.contest.look_contest(one, how, .None, cards.contest.Look {}, .Simulating { worlds: std.num.parse_u64(a[4])? }, deals, seed)
+        } else if a[3] == "heuristic" {
+            cards.contest.look_contest(one, how, .None, cards.contest.Look {}, .Heuristic, deals, seed)
+        } else {
+            let two = cards.contest.Net.load(std.sys.Fs.read(a[3])?)?
+            cards.contest.look_contest(one, how, .Some(two), look_of(a[4])?, .Heuristic, deals, seed)
+        }
+        let ms = (std.perf.now_ns() - t0) / 1_000_000
+        show("${a[2]} v ${a[3]} ${a[4]}", r)?
+        std.sys.Stdio.write_out("took $ms ms\n")?
+        return 0
+    }
+    // time NET DEALS SEED: one thread, microseconds a decision
+    if a.len() == 4 && a[0] == "time" {
+        let net = cards.contest.Net.load(std.sys.Fs.read(a[1])?)?
+        let deals = std.num.parse_u64(a[2])?
+        let seed = std.num.parse_u64(a[3])?
+        for how in ["plain", "short:8", "shortrule:8", "full:8", "short:100", "shortrule:100", "full:100"] {
+            let (ns, n) = cards.contest.time_look(net, look_of(how)?, .None, deals, seed)
+            std.sys.Stdio.write_out("$how: ${ns / 1000} us a decision, $n decisions\n")?
+        }
+        for w in [8u64, 100] {
+            let (ns, n) = cards.contest.time_look(net, cards.contest.Look {}, .Some(.Simulating { worlds: w }), deals, seed)
+            std.sys.Stdio.write_out("heuristic play-out:$w: ${ns / 1000} us a decision, $n decisions\n")?
+        }
         return 0
     }
     if a.len() != 3 { return 2 }
