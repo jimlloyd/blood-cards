@@ -134,8 +134,8 @@ test "data: threads, repeats and splits don't change a decision" {
             let rows = write_data(cfg, "f", "x")?
             assert std.sys.Fs.read("f")? == facts
             assert std.sys.Fs.read("x")? == input
-            let n1 = write_data(DataConfig { deals: 7, ..cfg }, "f1", "x1")?
-            let n2 = write_data(DataConfig { first_deal: 97, deals: 333, ..cfg }, "f2", "x2")?
+            let n1 = write_data(DataConfig { deals: 20, ..cfg }, "f1", "x1")?
+            let n2 = write_data(DataConfig { first_deal: 110, deals: 320, ..cfg }, "f2", "x2")?
             assert n1 + n2 == rows
             let joined = tensors(std.sys.Fs.read("f1")?, n1)?
             let more = tensors(std.sys.Fs.read("f2")?, n2)?
