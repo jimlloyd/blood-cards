@@ -9,6 +9,8 @@ pub struct Job {
     pub count: u64
     pub seed: u64
     pub worlds: u64
+    /// Nothing but the rules: random play-outs, and random play where the heuristic would choose.
+    pub zero: bool
 }
 
 pub struct Part {
@@ -101,6 +103,7 @@ priv fn count_outcomes(
     view: cards.hearts.HeartsView,
     legal: cards.core.CardSet,
     worlds: u64,
+    zero: bool,
     mut rng: cards.rng.Xoshiro256,
 ) -> [[u16; 29]; 13] {
     let out: [[u16; 29]; 13] = [[0; 29]; 13]
@@ -122,7 +125,7 @@ priv fn count_outcomes(
         while scan.pop_lowest() is .Some(card) {
             let game = world.clone()
             game.apply_play_legal(card)
-            let _ = cards.hearts.play_hand_heuristic(mut game)
+            let _ = if zero { cards.hearts.play_hand_random(mut game, mut rng) } else { cards.hearts.play_hand_heuristic(mut game) }
             let other_moon = false
             for s in 0..4u64 {
                 if s != me && game.points_taken[s] == 26 { other_moon = true }
@@ -165,9 +168,9 @@ pub fn make_part(j: Job) -> Part {
             let legal = st.legal_moves()
             let view = st.observation(seat)
             let how = rng.below_u64(10)
-            let card = cards.hearts.heuristic_play(view, legal)
+            let card = if j.zero { cards.hearts.random_play(legal, mut rng) } else { cards.hearts.heuristic_play(view, legal) }
             if legal.len() >= 2 {
-                let counts = count_outcomes(view, legal, j.worlds, mut rng)
+                let counts = count_outcomes(view, legal, j.worlds, j.zero, mut rng)
                 p.rows += 1
                 p.deal.push_u32_le(k.to_u32())
                 let scan = deal.hands[seat.index()]

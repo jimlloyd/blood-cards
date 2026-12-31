@@ -1,6 +1,6 @@
 namespace cards.trial
 
-/// data OUT_PREFIX FIRST_DEAL DEALS SEED WORLDS
+/// data OUT_PREFIX FIRST_DEAL DEALS SEED WORLDS [zero]
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         run() catch {
@@ -13,8 +13,9 @@ pub fn main() -> u8 {
 
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let a = std.os.args()
-    if a.len() != 5 {
-        std.sys.Stdio.eprintln("usage: data OUT_PREFIX FIRST_DEAL DEALS SEED WORLDS")
+    let zero = a.len() == 6 && a[5] == "zero"
+    if a.len() != 5 && !zero {
+        std.sys.Stdio.eprintln("usage: data OUT_PREFIX FIRST_DEAL DEALS SEED WORLDS [zero]")
         return 2
     }
     let first = std.num.parse_u64(a[1])?
@@ -25,7 +26,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     let at: u64 = 0
     while at < deals {
         let n: u64 = if deals - at < 50 { deals - at } else { 50 }
-        jobs.push(Job { first: first + at, count: n, seed, worlds })
+        jobs.push(Job { first: first + at, count: n, seed, worlds, zero })
         at += n
     }
     let t0 = std.perf.now_ns()
@@ -34,6 +35,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     let n: u64 = 0
     for p in parts { n += p.rows }
     let meta = "\"deals\":\"${deals}\",\"first_deal\":\"${first}\",\"format\":\"hearts-trial-0\",\"seed\":\"${seed}\",\"worlds\":\"${worlds}\""
+    if zero { meta.push(",\"playout\":\"random\"") }
     let base = a[0]
     write_files("${base}.facts.safetensors", "${base}.input.safetensors", parts, meta)?
     std.sys.Stdio.write_out("decisions=$n simulate_ms=$made\n")?

@@ -10,6 +10,8 @@ pub enum Player {
     Lowest
     Noisy { one_in: u64 }
     Simulating { worlds: u64 }
+    /// Simulating, with every hand finished by random legal play.
+    RandomSimulating { worlds: u64 }
 }
 
 /// Chooses a legal card for `p` using only `view`, `legal`, and the choice's RNG stream.
@@ -31,6 +33,7 @@ pub fn Player.choose(
             }
         }
         .Simulating { worlds } => cards.sim.simulated_play(view, legal, worlds, mut rng)
+        .RandomSimulating { worlds } => cards.sim.simulated_play_by(view, legal, worlds, true, mut rng)
     }
 }
 

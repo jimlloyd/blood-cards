@@ -13,6 +13,17 @@ pub fn simulated_play(
     worlds: u64,
     mut rng: cards.rng.Xoshiro256,
 ) -> cards.core.Card {
+    simulated_play_by(view, legal, worlds, false, mut rng)
+}
+
+/// `simulated_play`, or with `random` the same with every hand finished by random legal play.
+pub fn simulated_play_by(
+    view: cards.hearts.HeartsView,
+    legal: cards.core.CardSet,
+    worlds: u64,
+    random: bool,
+    mut rng: cards.rng.Xoshiro256,
+) -> cards.core.Card {
     if legal.len() < 2 || worlds == 0 {
         return cards.hearts.heuristic_play(view, legal)
     }
@@ -49,7 +60,7 @@ pub fn simulated_play(
             let card = cards.core.Card.from_index_unchecked(legal_cards[m_idx])
             let sim_state = world_base.clone()
             sim_state.apply_play_legal(card)
-            let scores = cards.hearts.play_hand_heuristic(mut sim_state)
+            let scores = if random { cards.hearts.play_hand_random(mut sim_state, mut rng) } else { cards.hearts.play_hand_heuristic(mut sim_state) }
             let sum: i64 = scores[0].to_i64() + scores[1].to_i64() + scores[2].to_i64() + scores[3].to_i64()
             totals[m_idx] += sum - 4 * scores[me].to_i64()
         }

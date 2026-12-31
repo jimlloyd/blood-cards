@@ -64,6 +64,10 @@ pub fn Net.load(file: [u8]) -> Net fails { std.Malformed, std.NotFound } {
     }
 }
 
+pub fn Net.duplicate(net: Net) -> Net {
+    Net { width: net.width, a: net.a.clone(), a0: net.a0.clone(), b: net.b.clone(), b0: net.b0.clone(), c: net.c.clone(), c0: net.c0.clone() }
+}
+
 priv fn sigmoid(x: f64) -> f64 { 1.0 / (1.0 + (-x).exp()) }
 
 /// The edge the net expects from each legal card, lowest first.
@@ -129,6 +133,7 @@ priv struct NetJob {
     other: Player
     net: Net
     stand_in: Option<Player>
+    rival: Option<Net>
 }
 
 /// The net in the seats of `mask`, `other` in the rest, on the contest's own chance rule.
@@ -140,6 +145,8 @@ priv fn play_net(deal: cards.deal.Deal4, mask: u64, j: NetJob, chance: u64) -> [
         let view = st.observation(seat)
         let card = if (mask >> seat.index()) & 1 == 1 {
             if j.stand_in is .Some(p) { p.choose(view, st.legal_moves(), mut rng) } else { j.net.choose(view, st.legal_moves()) }
+        } else if j.rival is .Some(r) {
+            r.choose(view, st.legal_moves())
         } else {
             j.other.choose(view, st.legal_moves(), mut rng)
         }
@@ -172,10 +179,20 @@ priv fn run_net(j: NetJob) -> SwappedPair {
 
 /// With `stand_in`, that player takes the net's seats: the loop must then agree with `swapped_pair`.
 pub fn net_contest(net: Net, stand_in: Option<Player>, other: Player, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
+    contest_of(net, stand_in, other, .None, deals, seed)
+}
+
+/// Two nets against each other.
+pub fn net_v_net(net: Net, rival: Net, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
+    contest_of(net, .None, .Heuristic, .Some(rival.duplicate()), deals, seed)
+}
+
+priv fn contest_of(net: Net, stand_in: Option<Player>, other: Player, rival: Option<Net>, deals: u64, seed: u64) -> SwappedPair needs { std.tasks.Tasks } {
     let jobs: Vec<NetJob> = []
     for i in 0..40u64 {
-        let copy = Net { width: net.width, a: net.a.clone(), a0: net.a0.clone(), b: net.b.clone(), b0: net.b0.clone(), c: net.c.clone(), c0: net.c0.clone() }
-        jobs.push(NetJob { first: i * deals / 40, count: (i + 1) * deals / 40 - i * deals / 40, seed, other, net: copy, stand_in })
+        let copy = net.duplicate()
+        let their = if rival is .Some(r) { Option<Net>.Some(r.duplicate()) } else { Option<Net>.None }
+        jobs.push(NetJob { first: i * deals / 40, count: (i + 1) * deals / 40 - i * deals / 40, seed, other, net: copy, stand_in, rival: their })
     }
     let parts = std.tasks.par_map(jobs, { j => run_net(j) })
     let edge = Edge { unit: 4 }

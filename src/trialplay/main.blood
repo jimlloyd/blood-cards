@@ -1,6 +1,6 @@
 namespace cards.trialplay
 
-/// play NET DEALS SEED   |   play probe NET PROBE
+/// play NET DEALS SEED   |   play probe NET PROBE   |   play versus NET NET DEALS SEED   |   play random DEALS SEED
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         run() catch {
@@ -22,7 +22,25 @@ priv fn show(name: str, r: cards.contest.SwappedPair) needs { std.sys.Stdio } fa
 
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
     let a = std.os.args()
+    let rules = cards.hearts.HeartsRules.standard()
+    if a.len() == 5 && a[0] == "versus" {
+        let one = cards.contest.Net.load(std.sys.Fs.read(a[1])?)?
+        let two = cards.contest.Net.load(std.sys.Fs.read(a[2])?)?
+        show("first net v second", cards.contest.net_v_net(one, two, std.num.parse_u64(a[3])?, std.num.parse_u64(a[4])?))?
+        return 0
+    }
     if a.len() != 3 { return 2 }
+    if a[0] == "random" {
+        let cfg = cards.contest.ContestConfig { deals: std.num.parse_u64(a[1])?, seed: std.num.parse_u64(a[2])? }
+        show("random v heuristic", cards.contest.swapped_pair(.Random, .Heuristic, cfg, rules))?
+        for w in [20u64, 100, 500] {
+            let p: cards.contest.Player = .RandomSimulating { worlds: w }
+            show("random-simulating:$w v heuristic", cards.contest.swapped_pair(p, .Heuristic, cfg, rules))?
+        }
+        let r: cards.contest.Player = .RandomSimulating { worlds: 100 }
+        show("random-simulating:100 v simulating:100", cards.contest.swapped_pair(r, .Simulating { worlds: 100 }, cfg, rules))?
+        return 0
+    }
     if a[0] == "probe" {
         let net = cards.contest.Net.load(std.sys.Fs.read(a[1])?)?
         let file = std.sys.Fs.read(a[2])?
@@ -60,7 +78,6 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
         let p: cards.contest.Player = .Simulating { worlds: w }
         show("net v simulating:$w", cards.contest.net_contest(net, .None, p, deals, seed))?
     }
-    let rules = cards.hearts.HeartsRules.standard()
     let cfg = cards.contest.ContestConfig { deals: 2000, seed }
     let five: cards.contest.Player = .Simulating { worlds: 5 }
     let noisy: cards.contest.Player = .Noisy { one_in: 3 }
