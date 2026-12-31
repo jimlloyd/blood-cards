@@ -1,0 +1,200 @@
+namespace cards.contest
+
+/// One layer's weights, stored by input: the row for input `i` is what it adds to every output.
+priv struct Weights {
+    outs: u64
+    w: Vec<f32>
+    b: Vec<f32>
+}
+
+priv struct RankLayer {
+    along: Weights
+    own: Weights
+    every: Weights
+    scale: Vec<f32>
+    shift: Vec<f32>
+}
+
+/// A net that reads each suit along its ranks, five neighbours at a time, with the same weights for every suit
+/// (`Suits` in the trainer). `width` channels for each of the 52 cards.
+pub struct RankNet {
+    width: u64
+    kind: Vec<f32>
+    first: Weights
+    layers: Vec<RankLayer>
+    last: Weights
+    last_by_output: Vec<f32>
+}
+
+/// Ranks in a suit, and how many neighbours a card is read with.
+priv const RANKS: u64 = 13
+priv const SPAN: u64 = 5
+/// What the net is given for each card: 10 of its own numbers, 2 for its suit, 5 for the whole position.
+priv const GIVEN: u64 = 17
+
+priv fn weights(file: [u8], name: str, ins: u64) -> Weights fails { std.Malformed, std.NotFound } {
+    let b = floats(tensor(file, "${name}.bias")?)
+    let raw = floats(tensor(file, "${name}.weight")?)
+    let outs = b.len()
+    if outs == 0 || raw.len() != outs * ins { fail std.Malformed { at: 0 } }
+    let w: Vec<f32> = Vec.with_capacity(raw.len())
+    for i in 0..ins { for o in 0..outs { w.push(raw[o * ins + i]) } }
+    Weights { outs, w, b }
+}
+
+/// Whether `file` holds a net of this kind.
+pub fn is_rank_net(file: [u8]) -> bool fails { std.Malformed, std.NotFound } {
+    let r = std.bytes.Reader.new(file)
+    let n = r.u64_le() ?? 0
+    let head = std.text.from_utf8_slice(file[8..8 + n])?
+    let end = head.len()
+    (head.find("\"first.lin.weight\"") ?? end) != end
+}
+
+pub fn RankNet.load(file: [u8]) -> RankNet fails { std.Malformed, std.NotFound } {
+    let first = weights(file, "first.lin", SPAN * GIVEN)?
+    let width = first.outs
+    let kind = floats(tensor(file, "kind")?)
+    if width > MAX_WIDTH || kind.len() != 8 { fail std.Malformed { at: 0 } }
+    let layers: Vec<RankLayer> = []
+    for k in 0..3u64 {
+        let along = weights(file, "along.$k.lin", SPAN * width)?
+        let own = weights(file, "own.$k", width)?
+        let every = weights(file, "all.$k", width)?
+        let scale = floats(tensor(file, "norm.$k.weight")?)
+        let shift = floats(tensor(file, "norm.$k.bias")?)
+        if along.outs != width || own.outs != width || every.outs != width || scale.len() != width || shift.len() != width {
+            fail std.Malformed { at: 0 }
+        }
+        layers.push(RankLayer { along, own, every, scale, shift })
+    }
+    let last = weights(file, "last", width)?
+    if last.outs != 4 && last.outs != 5 { fail std.Malformed { at: 0 } }
+    let last_by_output = floats(tensor(file, "last.weight")?)
+    RankNet { width, kind, first, layers, last, last_by_output }
+}
+
+priv fn Weights.duplicate(a: Weights) -> Weights { Weights { outs: a.outs, w: a.w.clone(), b: a.b.clone() } }
+
+pub fn RankNet.duplicate(net: RankNet) -> RankNet {
+    let layers: Vec<RankLayer> = []
+    for l in net.layers {
+        layers.push(RankLayer {
+            along: l.along.duplicate(), own: l.own.duplicate(), every: l.every.duplicate(), scale: l.scale.clone(), shift: l.shift.clone(),
+        })
+    }
+    RankNet {
+        width: net.width, kind: net.kind.clone(), first: net.first.duplicate(), layers, last: net.last.duplicate(),
+        last_by_output: net.last_by_output.clone(),
+    }
+}
+
+pub fn RankNet.outs(net: RankNet) -> u64 { net.last.outs }
+
+/// Every card with its neighbours up to two ranks either side in its own suit, through one layer. Past the ends is 0.
+priv fn along(h: Vec<f32>, ins: u64, l: Weights) -> Vec<f32> {
+    let outs = l.outs
+    let out: Vec<f32> = Vec.with_capacity(52 * outs)
+    for card in 0..52u64 {
+        let rank = card % RANKS
+        let sum: [f32; 1024] = [0.0f32; 1024]
+        for j in 0..outs { sum[j] = l.b[j] }
+        for k in 0..SPAN {
+            if rank + k < 2 || rank + k >= RANKS + 2 { continue }
+            let x = h[(card + k - 2) * ins..(card + k - 1) * ins]
+            let c: u64 = 0
+            while c + 4 <= ins {
+                let at = (k * ins + c) * outs
+                let w0 = l.w[at..at + outs]
+                let w1 = l.w[at + outs..at + 2 * outs]
+                let w2 = l.w[at + 2 * outs..at + 3 * outs]
+                let w3 = l.w[at + 3 * outs..at + 4 * outs]
+                let x0 = x[c]
+                let x1 = x[c + 1]
+                let x2 = x[c + 2]
+                let x3 = x[c + 3]
+                for j in 0..outs { sum[j] += x0 * w0[j] + x1 * w1[j] + x2 * w2[j] + x3 * w3[j] }
+                c += 4
+            }
+            while c < ins {
+                let w = l.w[(k * ins + c) * outs..(k * ins + c + 1) * outs]
+                let v = x[c]
+                for j in 0..outs { sum[j] += v * w[j] }
+                c += 1
+            }
+        }
+        for j in 0..outs { out.push(sum[j]) }
+    }
+    out
+}
+
+/// All 52 cards' outputs, `outs` to a card, before any sigmoid.
+pub fn RankNet.raw(net: RankNet, x: [u8; 525]) -> Vec<f32> {
+    let width = net.width
+    let given: Vec<f32> = Vec.with_capacity(52 * GIVEN)
+    for card in 0..52u64 {
+        for i in 0..10u64 { given.push(x[card * 10 + i].to_f32() / 255.0f32) }
+        for i in 0..2u64 { given.push(net.kind[card / RANKS * 2 + i]) }
+        for i in 0..5u64 { given.push(x[520 + i].to_f32() / 255.0f32) }
+    }
+    let h = along(given, GIVEN, net.first)
+    for i in 0..h.len() { if h[i] < 0.0f32 { h[i] = 0.0f32 } }
+    for l in net.layers {
+        // What each suit holds on average, and the four added up.
+        let suit: Vec<f32> = Vec.with_capacity(4 * width)
+        for s in 0..4u64 {
+            let sum: [f32; 1024] = [0.0f32; 1024]
+            for r in 0..RANKS {
+                let row = h[(s * RANKS + r) * width..(s * RANKS + r + 1) * width]
+                for j in 0..width { sum[j] += row[j] }
+            }
+            for j in 0..width { suit.push(sum[j] / 13.0f32) }
+        }
+        let whole: [f32; 1024] = [0.0f32; 1024]
+        for j in 0..width { whole[j] = l.every.b[j] }
+        for i in 0..width {
+            let v = suit[i] + suit[width + i] + suit[2 * width + i] + suit[3 * width + i]
+            let w = l.every.w[i * width..(i + 1) * width]
+            for j in 0..width { whole[j] += v * w[j] }
+        }
+        let mix: Vec<f32> = Vec.with_capacity(4 * width)
+        for s in 0..4u64 {
+            let sum: [f32; 1024] = [0.0f32; 1024]
+            for j in 0..width { sum[j] = whole[j] + l.own.b[j] }
+            for i in 0..width {
+                let v = suit[s * width + i]
+                let w = l.own.w[i * width..(i + 1) * width]
+                for j in 0..width { sum[j] += v * w[j] }
+            }
+            for j in 0..width { mix.push(sum[j]) }
+        }
+        let normed: Vec<f32> = Vec.with_capacity(52 * width)
+        for card in 0..52u64 {
+            let row = h[card * width..(card + 1) * width]
+            let mean: f32 = 0.0f32
+            for j in 0..width { mean += row[j] }
+            mean = mean / width.to_f32()
+            let spread: f32 = 0.0f32
+            for j in 0..width { spread += (row[j] - mean) * (row[j] - mean) }
+            let by = 1.0f32 / (spread / width.to_f32() + 1e-5f32).sqrt()
+            for j in 0..width { normed.push((row[j] - mean) * by * l.scale[j] + l.shift[j]) }
+        }
+        let step = along(normed, width, l.along)
+        for card in 0..52u64 {
+            for j in 0..width {
+                let v = step[card * width + j] + mix[card / RANKS * width + j]
+                if v > 0.0f32 { h[card * width + j] += v }
+            }
+        }
+    }
+    let outs = net.last.outs
+    let out: Vec<f32> = Vec.with_capacity(52 * outs)
+    for card in 0..52u64 {
+        for q in 0..outs {
+            let sum: f32 = net.last.b[q]
+            for j in 0..width { sum += h[card * width + j] * net.last_by_output[q * width + j] }
+            out.push(sum)
+        }
+    }
+    out
+}

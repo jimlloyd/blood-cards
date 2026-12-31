@@ -124,6 +124,21 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
             }
         }
         std.sys.Stdio.write_out("probe: $n scores, largest difference $worst\n")?
+        if net.ranks is .Some(ranks) {
+            let raw = cards.contest.floats(cards.contest.tensor(file, "raw")?)
+            let far: f64 = 0.0
+            for r in 0..ls.len() / 13 {
+                let x: [u8; 525] = [0; 525]
+                for i in 0..525u64 { x[i] = xs[r * 525 + i] }
+                let got = ranks.raw(x)
+                for i in 0..got.len() {
+                    let d = (got[i] - raw[r * got.len() + i]).to_f64()
+                    if d > far { far = d }
+                    if -d > far { far = -d }
+                }
+            }
+            std.sys.Stdio.write_out("probe: ${raw.len()} raw outputs, largest difference $far\n")?
+        }
         return 0
     }
     let net = cards.contest.Net.load(std.sys.Fs.read(a[0])?)?

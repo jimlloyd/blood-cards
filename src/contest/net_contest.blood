@@ -14,6 +14,8 @@ pub struct Net {
     pub c0: Vec<f32>
     /// Outputs a card: 4 for the first trial's net, 5 for one that predicts the queen apart from the hearts.
     pub outs: u64
+    /// A net that reads along the ranks. It is then the whole net, and the layers above are empty.
+    pub ranks: Option<RankNet>
 }
 
 /// The bytes of one tensor in a safetensors file.
@@ -48,6 +50,10 @@ priv fn turned(v: Vec<f32>, rows: u64, cols: u64) -> Vec<f32> {
 }
 
 pub fn Net.load(file: [u8]) -> Net fails { std.Malformed, std.NotFound } {
+    if is_rank_net(file)? {
+        let ranks = RankNet.load(file)?
+        return Net { width: 0, a: [], a0: [], b: [], b0: [], c: [], c0: [], outs: ranks.outs(), ranks: .Some(ranks) }
+    }
     let a = floats(tensor(file, "l1.weight")?)
     let b = floats(tensor(file, "l2.weight")?)
     let a0 = floats(tensor(file, "l1.bias")?)
@@ -67,17 +73,39 @@ pub fn Net.load(file: [u8]) -> Net fails { std.Malformed, std.NotFound } {
         c: floats(tensor(file, "l3.weight")?),
         c0,
         outs,
+        ranks: .None,
     }
 }
 
 pub fn Net.duplicate(net: Net) -> Net {
-    Net { width: net.width, a: net.a.clone(), a0: net.a0.clone(), b: net.b.clone(), b0: net.b0.clone(), c: net.c.clone(), c0: net.c0.clone(), outs: net.outs }
+    let ranks: Option<RankNet> = if net.ranks is .Some(r) { .Some(r.duplicate()) } else { .None }
+    Net { ranks, width: net.width, a: net.a.clone(), a0: net.a0.clone(), b: net.b.clone(), b0: net.b0.clone(), c: net.c.clone(), c0: net.c0.clone(), outs: net.outs }
 }
 
 priv fn sigmoid(x: f64) -> f64 { 1.0 / (1.0 + (-x).exp()) }
 
+/// The edge in points that one card's outputs add up to.
+priv fn edge_of(o: [f64; 5], outs: u64, taken: f64) -> f64 {
+    // 0 is points to come over 26 with 4 outputs, and all the hand's hearts over 13 with 5.
+    let mine = if outs == 5 { 13.0 * (o[0] + sigmoid(o[4])) } else { o[0] * 26.0 + taken * (1.0 - sigmoid(o[3])) }
+    (26.0 - 4.0 * mine + 156.0 * sigmoid(o[2]) - 52.0 * sigmoid(o[3])) / 3.0
+}
+
 /// The edge the net expects from each legal card, lowest first.
 pub fn Net.scores(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [f64; 13] {
+    if net.ranks is .Some(r) {
+        let all = r.raw(x)
+        let out: [f64; 13] = [0.0; 13]
+        let scan = legal
+        let row: u64 = 0
+        while scan.pop_lowest() is .Some(card) {
+            let o: [f64; 5] = [0.0; 5]
+            for q in 0..net.outs { o[q] = all[card.index_u64() * net.outs + q].to_f64() }
+            out[row] = edge_of(o, net.outs, x[520].to_f64() / 9.0)
+            row += 1
+        }
+        return out
+    }
     let width = net.width
     let h: [f32; 1024] = [0.0f32; 1024]
     for j in 0..width { h[j] = net.a0[j] }
@@ -108,9 +136,7 @@ pub fn Net.scores(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [f64; 13
             for j in 0..width { if g[j] > 0.0f32 { sum += g[j] * w[j] } }
             o[q] = sum.to_f64()
         }
-        // 0 is points to come over 26 with 4 outputs, and all the hand's hearts over 13 with 5.
-        let mine = if net.outs == 5 { 13.0 * (o[0] + sigmoid(o[4])) } else { o[0] * 26.0 + taken * (1.0 - sigmoid(o[3])) }
-        out[row] = (26.0 - 4.0 * mine + 156.0 * sigmoid(o[2]) - 52.0 * sigmoid(o[3])) / 3.0
+        out[row] = edge_of(o, net.outs, taken)
         row += 1
     }
     out
