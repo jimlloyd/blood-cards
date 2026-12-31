@@ -1,0 +1,31 @@
+namespace cards.contest
+
+test "contest: the simulating player beats the heuristic by the edge measured on 30 December" {
+    let rules = cards.hearts.HeartsRules.standard()
+    let cfg = ContestConfig { deals: 400, seed: 21 }
+    let five: Player = .Simulating { worlds: 5 }
+    let one = provide { std.tasks.Tasks.Deterministic } { swapped_pair(five, .Heuristic, cfg, rules) }
+    let many = provide { std.tasks.PoolTasks } { swapped_pair(five, .Heuristic, cfg, rules) }
+    assert one == many
+    let gap = many.edge.mean() - 1.622
+    let by = 5.0 * many.edge.std_error()
+    assert gap < by && -gap < by
+    assert many.edge.mean() > 4.0 * many.edge.std_error()
+    let even = provide { std.tasks.PoolTasks } { swapped_pair(five, five, ContestConfig { deals: 100, seed: 22 }, rules) }
+    assert even.edge.sum == 0
+}
+
+test "contest: the simulating player gets the number of worlds it was given" {
+    for seed in 0..40u64 {
+        let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(seed))
+        let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+        st.apply_play_legal(cards.core.TWO_OF_CLUBS)
+        let view = st.observation(st.current_seat())
+        let legal = st.legal_moves()
+        for worlds in 1..4u64 {
+            let player: Player = .Simulating { worlds }
+            let want = cards.sim.simulated_play(view, legal, worlds, mut cards.rng.Xoshiro256.from_seed(seed))
+            assert player.choose(view, legal, mut cards.rng.Xoshiro256.from_seed(seed)) == want
+        }
+    }
+}
