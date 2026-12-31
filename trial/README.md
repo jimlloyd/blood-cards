@@ -87,5 +87,6 @@ It should say `bad 0`.
 
 ## What has been run
 
-All of it on Linux, on a Mac Mini's CPU. The Mac build and `mps` have not been
-tried.
+All of it on Linux, on a Mac Mini's CPU, from a fresh clone. On a Mac, step 1
+gives the same checksum and the same difference, to the last digit, so the two
+can share data. Training on a Mac, with or without `mps`, has not been tried.
