@@ -1,5 +1,8 @@
 namespace cards.label
 
+/// Training deals have streams of their own, as in `cards.data`: a contest never plays one.
+priv const DEAL_STREAM_OFFSET: u64 = 4_294_967_296
+
 /// A run of deals to label.
 priv struct Job {
     first: u64
@@ -14,10 +17,11 @@ priv struct Part {
     rows: u64
     chances: std.bytes.Bytes
     deal: std.bytes.Bytes
+    who: std.bytes.Bytes
+    leader: std.bytes.Bytes
     hand: std.bytes.Bytes
     legal: std.bytes.Bytes
     plays: std.bytes.Bytes
-    who: std.bytes.Bytes
     input: std.bytes.Bytes
 }
 
@@ -80,12 +84,14 @@ priv fn make_part(j: Job) -> Part {
         legal: std.bytes.Bytes.new(),
         plays: std.bytes.Bytes.new(),
         who: std.bytes.Bytes.new(),
+        leader: std.bytes.Bytes.new(),
         input: std.bytes.Bytes.new(),
     }
     for k in j.first..j.first + j.count {
-        let rng = cards.rng.Xoshiro256.from_stream(j.seed, k)
+        let rng = cards.rng.Xoshiro256.from_stream(j.seed, DEAL_STREAM_OFFSET + k)
         let deal = cards.deal.Deal4.random_fast(mut rng)
         let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+        let leader = st.current_seat()
         let plays: [u8; 52] = [255; 52]
         let n_plays: u64 = 0
         while st.phase == .Playing {
@@ -102,6 +108,7 @@ priv fn make_part(j: Job) -> Part {
                 while mine.pop_lowest() is .Some(c) { p.hand.push_byte(c.index()) }
                 p.plays.push_bytes(plays)
                 p.who.push_byte(seat.to_u8())
+                p.leader.push_byte(leader.to_u8())
                 let scan = legal
                 let top: f64 = -1000.0
                 for row in 0..13u64 {
@@ -142,17 +149,18 @@ priv fn hex(bytes: [u8]) -> str {
     out
 }
 
-/// Version 2 of the training file: `chances` (13 cards by 5 numbers) in the place of `counts`.
+/// Version 2 of the training file: `chances` (13 cards by 5 numbers) in the place of `counts`, the rest as in
+/// `cards.data`. No hand here has a pass.
 priv fn write_files(base: str, parts: Vec<Part>, meta: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let n: u64 = 0
     for p in parts { n += p.rows }
-    let names: [str; 6] = ["chances", "deal", "hand", "legal", "plays", "seat"]
-    let types: [str; 6] = ["F32", "U32", "U8", "U8", "U8", "U8"]
-    let shapes: [str; 6] = ["$n,13,5", "$n", "$n,13", "$n,13", "$n,52", "$n"]
-    let sizes: [u64; 6] = [260, 4, 13, 13, 52, 1]
+    let names: [str; 10] = ["chances", "deal", "seat", "leader", "hand", "passed", "received", "pass_dir", "legal", "plays"]
+    let types: [str; 10] = ["F32", "U32", "U8", "U8", "U8", "U8", "U8", "U8", "U8", "U8"]
+    let shapes: [str; 10] = ["$n,13,5", "$n", "$n", "$n", "$n,13", "$n,3", "$n,3", "$n", "$n,13", "$n,52"]
+    let sizes: [u64; 10] = [260, 4, 1, 1, 13, 3, 3, 1, 13, 52]
     let body = "\"__metadata__\":{${meta}}"
     let at: u64 = 0
-    for i in 0..6u64 {
+    for i in 0..10u64 {
         body.push(",")
         body.push(cards.trial.entry(names[i], types[i], shapes[i], at, at + sizes[i] * n))
         at += sizes[i] * n
@@ -160,10 +168,13 @@ priv fn write_files(base: str, parts: Vec<Part>, meta: str) needs { std.sys.Fs }
     let out = cards.trial.header(body)
     for p in parts { out.push_bytes(p.chances) }
     for p in parts { out.push_bytes(p.deal) }
+    for p in parts { out.push_bytes(p.who) }
+    for p in parts { out.push_bytes(p.leader) }
     for p in parts { out.push_bytes(p.hand) }
+    for _ in 0..6 * n { out.push_byte(255) }
+    for _ in 0..n { out.push_byte(3) }
     for p in parts { out.push_bytes(p.legal) }
     for p in parts { out.push_bytes(p.plays) }
-    for p in parts { out.push_bytes(p.who) }
     let e = cards.trial.entry("input", "U8", "$n,525", 0, 525 * n)
     let inp = cards.trial.header("\"__metadata__\":{${meta}},${e}")
     for p in parts { inp.push_bytes(p.input) }
@@ -210,7 +221,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     let made = (std.perf.now_ns() - t0) / 1_000_000
     let n: u64 = 0
     for p in parts { n += p.rows }
-    let meta = "\"deals\":\"${deals}\",\"finish\":\"stop\",\"first_deal\":\"${first}\",\"format\":\"hearts-trial-0\",\"judge_sha256\":\"${judge_sum}\",\"net_sha256\":\"${sum}\",\"seed\":\"${seed}\",\"version\":\"2\",\"worlds\":\"${worlds}\""
+    let meta = "\"deals\":\"${deals}\",\"finish\":\"stop\",\"first_deal\":\"${first}\",\"format\":\"blood-cards-hearts\",\"judge_sha256\":\"${judge_sum}\",\"net_sha256\":\"${sum}\",\"passing\":\"none\",\"seed\":\"${seed}\",\"version\":\"2\",\"worlds\":\"${worlds}\""
     write_files(a[0], parts, meta)?
     std.sys.Stdio.write_out("decisions=$n simulate_ms=$made\n")?
     0
