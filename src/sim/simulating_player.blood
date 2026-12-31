@@ -1,5 +1,126 @@
 namespace cards.sim
 
+/// Per-move simulation summary across determinized worlds.
+@derive(Eq)
+pub struct Outcomes {
+    pub worlds: u64
+    pub margins: [i64; 13]
+    pub counts: [[u64; 30]; 13]
+}
+
+/// Evaluates every legal card in `view` across `worlds` determinized worlds finished with `playout`.
+///
+/// With `.Heuristic`, enumerates every arrangement once when at most `worlds` exist and samples
+/// otherwise. With `.Random`, always samples `worlds` times and gives every legal card the same
+/// playout seed per world. Returns all zeros when `worlds == 0`, `legal` is empty, or no
+/// arrangement satisfies `view`.
+pub fn simulated_outcomes(
+    view: cards.hearts.HeartsView,
+    legal: cards.core.CardSet,
+    worlds: u64,
+    playout: PolicyKind,
+    mut rng: cards.rng.Xoshiro256,
+) -> Outcomes {
+    let empty = Outcomes {
+        worlds: 0,
+        margins: [0; 13],
+        counts: [[0; 30]; 13],
+    }
+    if worlds == 0 || legal.is_empty() {
+        return empty
+    }
+
+    let space = view.undetermined_space()
+    let d_sub: u64 = space.count_u64()
+    if d_sub == 0 {
+        return empty
+    }
+
+    let legal_cards: [u8; 13] = [0; 13]
+    let num_legal: u64 = 0
+    let scan = legal
+    while scan.pop_lowest() is .Some(c) {
+        if num_legal < 13 {
+            legal_cards[num_legal] = c.index()
+            num_legal += 1
+        }
+    }
+
+    let exhaustive: bool = playout == .Heuristic && d_sub <= worlds
+    let count: u64 = if exhaustive { d_sub } else { worlds }
+    let me: u64 = view.seat.index()
+    let margins: [i64; 13] = [0; 13]
+    let counts: [[u64; 30]; 13] = [[0; 30]; 13]
+
+    for w in 0..count {
+        let opp_hands: [cards.core.CardSet; 3] = if exhaustive {
+            space.unrank_u64_unchecked(w)
+        } else {
+            let (h, _) = space.sample(mut rng)
+            h
+        }
+        let world_base = view.world(opp_hands, mut rng)
+        let world_seed: u64 = if playout == .Random { rng.next_u64() } else { 0 }
+
+        for m_idx in 0..num_legal {
+            let card = cards.core.Card.from_index_unchecked(legal_cards[m_idx])
+            let sim_state = world_base.clone()
+            sim_state.apply_play_legal(card)
+            let scores = match playout {
+                .Heuristic => cards.hearts.play_hand_heuristic(mut sim_state)
+                .Random => {
+                    let play_rng = cards.rng.Xoshiro256.from_seed(world_seed)
+                    cards.hearts.play_hand_random(mut sim_state, mut play_rng)
+                }
+            }
+            let sum: i64 = scores[0].to_i64() + scores[1].to_i64() + scores[2].to_i64() + scores[3].to_i64()
+            margins[m_idx] += sum - 4 * scores[me].to_i64()
+
+            let mine_pts: u8 = sim_state.points_taken[me]
+            let col: u64 = if mine_pts == 26 {
+                26
+            } else if sim_state.points_taken[0] == 26
+                || sim_state.points_taken[1] == 26
+                || sim_state.points_taken[2] == 26
+                || sim_state.points_taken[3] == 26
+            {
+                27
+            } else {
+                mine_pts.to_u64()
+            }
+            counts[m_idx][col] += 1
+            if sim_state.taken_by[me].contains(card) {
+                counts[m_idx][28] += 1
+            }
+            if sim_state.taken_by[me].contains(cards.core.QUEEN_OF_SPADES) {
+                counts[m_idx][29] += 1
+            }
+        }
+    }
+
+    Outcomes {
+        worlds: count,
+        margins,
+        counts,
+    }
+}
+
+/// Returns the legal card with the highest margin in `o`, breaking ties by lowest card index.
+pub fn Outcomes.best(o: Outcomes, legal: cards.core.CardSet) -> cards.core.Card {
+    let scan = legal
+    let best_card = scan.pop_lowest() ?? cards.core.TWO_OF_CLUBS
+    let best_margin: i64 = o.margins[0]
+    let row: u64 = 1
+    while scan.pop_lowest() is .Some(card) {
+        if row < 13 && o.margins[row] > best_margin {
+            best_margin = o.margins[row]
+            best_card = card
+        }
+        row += 1
+    }
+    best_card
+}
+
 /// Chooses a legal Hearts card from `view` by rolling out `worlds` determinized worlds
 /// with the heuristic policy and maximizing average opponent points minus own points.
 ///
@@ -16,52 +137,9 @@ pub fn simulated_play(
     if legal.len() < 2 || worlds == 0 {
         return cards.hearts.heuristic_play(view, legal)
     }
-
-    let space = view.undetermined_space()
-    let d_sub: u64 = space.count_u64()
-    if d_sub == 0 {
+    let outcomes = simulated_outcomes(view, legal, worlds, .Heuristic, mut rng)
+    if outcomes.worlds == 0 {
         return cards.hearts.heuristic_play(view, legal)
     }
-
-    let legal_cards: [u8; 52] = [0; 52]
-    let num_legal: u64 = 0
-    let scan = legal
-    while scan.pop_lowest() is .Some(c) {
-        legal_cards[num_legal] = c.index()
-        num_legal += 1
-    }
-
-    let exhaustive: bool = d_sub <= worlds
-    let count: u64 = if exhaustive { d_sub } else { worlds }
-    let me: u64 = view.seat.index()
-    let totals: [i64; 52] = [0; 52]
-
-    for w in 0..count {
-        let opp_hands: [cards.core.CardSet; 3] = if exhaustive {
-            space.unrank_u64_unchecked(w)
-        } else {
-            let (h, _) = space.sample(mut rng)
-            h
-        }
-        let world_base = view.world(opp_hands, mut rng)
-
-        for m_idx in 0..num_legal {
-            let card = cards.core.Card.from_index_unchecked(legal_cards[m_idx])
-            let sim_state = world_base.clone()
-            sim_state.apply_play_legal(card)
-            let scores = cards.hearts.play_hand_heuristic(mut sim_state)
-            let sum: i64 = scores[0].to_i64() + scores[1].to_i64() + scores[2].to_i64() + scores[3].to_i64()
-            totals[m_idx] += sum - 4 * scores[me].to_i64()
-        }
-    }
-
-    let best_card = cards.core.Card.from_index_unchecked(legal_cards[0])
-    let best_total: i64 = totals[0]
-    for m_idx in 1..num_legal {
-        if totals[m_idx] > best_total {
-            best_total = totals[m_idx]
-            best_card = cards.core.Card.from_index_unchecked(legal_cards[m_idx])
-        }
-    }
-    best_card
+    outcomes.best(legal)
 }

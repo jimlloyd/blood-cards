@@ -1,0 +1,67 @@
+namespace cards.data
+
+priv fn scale_chance(n: u64, total: u64) -> u8 {
+    if total == 0 || n == 0 {
+        return 0
+    }
+    if n >= total {
+        return 255
+    }
+    let num = uint.U128.from_u64(n)
+        .wrapping_mul_u64(510)
+        .wrapping_add(uint.U128.from_u64(total))
+    let (q, _) = num.div_rem_u64(2 * total) ?? (uint.U128.zero(), 0)
+    q.low_u64().to_u8()
+}
+
+/// Encodes a Hearts view and legal card set into the 525-byte neural network input vector.
+pub fn net_input(view: cards.hearts.HeartsView, legal: cards.core.CardSet) -> [u8; 525] {
+    let x: [u8; 525] = [0; 525]
+    let me: u64 = view.seat.index()
+    let space = view.undetermined_space()
+    let total: u64 = space.count_u64()
+    let held = space.holder_counts()
+    let taken = view.taken_by[0]
+        .union(view.taken_by[1])
+        .union(view.taken_by[2])
+        .union(view.taken_by[3])
+
+    for id in 0..52u64 {
+        let c = cards.core.Card.from_index_unchecked(id.to_u8())
+        let base: u64 = id * 10
+        if legal.contains(c) {
+            x[base] = 255
+        }
+        if view.hand.contains(c) {
+            x[base + 1] = 255
+        }
+        x[base + 2] = scale_chance(held[id][0], total)
+        x[base + 3] = scale_chance(held[id][1], total)
+        x[base + 4] = scale_chance(held[id][2], total)
+        if !taken.contains(c) {
+            if c.suit() == .Hearts {
+                x[base + 9] = 20
+            } else if c == cards.core.QUEEN_OF_SPADES {
+                x[base + 9] = 255
+            }
+        }
+    }
+
+    for i in 0..view.trick.count.to_u64() {
+        let rel: u64 = (view.trick.leader.index() + i + 4 - me) % 4
+        if rel > 0 {
+            x[view.trick.cards[i].to_u64() * 10 + 4 + rel] = 255
+        }
+    }
+    if view.trick.count > 0 {
+        x[view.trick.winning_card.to_u64() * 10 + 8] = 255
+    }
+
+    for k in 0..4u64 {
+        x[520 + k] = view.points_taken[(me + k) % 4] * 9
+    }
+    if view.hearts_broken {
+        x[524] = 255
+    }
+    x
+}

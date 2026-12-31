@@ -1,0 +1,34 @@
+namespace cards.cli
+
+priv fn data_args(more: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["--mode", "data"]
+    for a in more { args.push(a.clone()) }
+    args
+}
+
+priv fn refusal(more: Vec<str>) -> str {
+    let _ = parse_args(data_args(more)) catch { CliError { msg } => return msg }
+    ""
+}
+
+test "data options: good ones reach the config" {
+    let plain = data_config(parse_args(data_args(["--out", "d/a"]))?)
+    assert plain == cards.data.DataConfig { seed: 42, first_deal: 0, deals: 10_000, worlds: 100, passing: .None, playout: .Heuristic }
+    let full = data_config(parse_args(data_args([
+        "--out", "d/a", "--passing", "rotate", "--playout", "random", "--worlds", "65535", "--trials", "3",
+        "--first-deal", "4294967293", "--seed", "18446744073709551615",
+    ]))?)
+    assert full == cards.data.DataConfig {
+        seed: 18_446_744_073_709_551_615, first_deal: 4_294_967_293, deals: 3, worlds: 65_535, passing: .Rotate, playout: .Random,
+    }
+}
+
+test "data options: bad ones are named" {
+    assert refusal([]).contains("--out")
+    assert refusal(["--out", "a", "--game", "spades"]).contains("hearts")
+    assert refusal(["--out", "a", "--passing", "left"]).contains("--passing")
+    assert refusal(["--out", "a", "--playout", "net"]).contains("--playout")
+    assert refusal(["--out", "a", "--worlds", "many"]).contains("--worlds")
+    assert refusal(["--out", "a", "--first-deal", "-1"]).contains("--first-deal")
+    assert refusal(["--out", "a", "--worlds", "65536"]).contains("65535")
+}

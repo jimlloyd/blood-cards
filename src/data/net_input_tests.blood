@@ -1,0 +1,83 @@
+namespace cards.data
+
+/// 255 * n / total to the nearest whole number, a half going up, by adding and taking away.
+priv fn rounded(n: u64, total: u64) -> (u8, bool) {
+    let q: u8 = 0
+    let r: u64 = total
+    for _ in 0..510u64 {
+        r += n
+        if r >= 2 * total {
+            r -= 2 * total
+            q += 1
+        }
+    }
+    (q, r == 0)
+}
+
+/// The input column by column, with chances from `held`: how many of `total` arrangements give each
+/// card to the left, across and right.
+priv fn table_input(v: cards.hearts.HeartsView, legal: cards.core.CardSet, held: [[u64; 3]; 52], total: u64) -> [u8; 525] {
+    let x: [u8; 525] = [0; 525]
+    let me = v.seat.index()
+    for id in 0..52u64 {
+        let c = cards.core.Card.from_index_unchecked(id.to_u8())
+        if legal.contains(c) { x[id * 10] = 255 }
+        if v.hand.contains(c) { x[id * 10 + 1] = 255 }
+        for k in 0..3u64 {
+            let (chance, _) = rounded(held[id][k], total)
+            x[id * 10 + 2 + k] = chance
+        }
+        let gone = false
+        for s in 0..4u64 { if v.taken_by[s].contains(c) { gone = true } }
+        if !gone && c.suit() == .Hearts { x[id * 10 + 9] = 20 }
+        if !gone && id == 49 { x[id * 10 + 9] = 255 }
+    }
+    for i in 0..v.trick.count.to_u64() {
+        let from_me = (v.trick.leader.index() + i + 4 - me) % 4
+        x[v.trick.cards[i].to_u64() * 10 + 4 + from_me] = 255
+    }
+    if v.trick.count > 0 { x[v.trick.winning_card.to_u64() * 10 + 8] = 255 }
+    for k in 0..4u64 { x[520 + k] = v.points_taken[(me + k) % 4] * 9 }
+    if v.hearts_broken { x[524] = 255 }
+    x
+}
+
+test "net input: every column, with the chances from a list of the arrangements when there are few" {
+    let halves: u64 = 0
+    let listed: u64 = 0
+    let passed: u64 = 0
+    let deals: Vec<u64> = [435, 763, 1111, 1123]    // floating point gets a half wrong in each
+    for k in 300..324u64 { deals.push(k) }
+    for deal_no in deals {
+        for d in play_deal(DataConfig { seed: 35, worlds: 1, passing: .Rotate }, deal_no) {
+            let space = d.view.undetermined_space()
+            let total = space.count_u64()
+            let held = space.holder_counts()
+            if total < 2000 {
+                let counted: [[u64; 3]; 52] = [[0; 3]; 52]
+                for id in 0..total {
+                    let hands = space.unrank_u64_unchecked(id)
+                    for k in 0..3u64 {
+                        while hands[k].pop_lowest() is .Some(c) { counted[c.index_u64()][k] += 1 }
+                    }
+                }
+                assert held == counted
+                listed += 1
+            }
+            let x = net_input(d.view, d.legal)
+            assert x == table_input(d.view, d.legal, held, total)
+            for row in held {
+                for n in row {
+                    let (_, half) = rounded(n, total)
+                    if half { halves += 1 }
+                }
+            }
+            let mine = d.view.passed_by_me.difference(d.view.played)
+            while mine.pop_lowest() is .Some(c) {
+                assert x[c.index_u64() * 10 + [2u64, 4, 3][deal_no % 4]] == 255
+                passed += 1
+            }
+        }
+    }
+    assert halves > 100 && listed > 100 && passed > 100
+}
