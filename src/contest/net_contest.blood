@@ -324,3 +324,72 @@ priv fn contest_of(net: Net, stand_in: Option<Player>, other: Player, rival: Opt
     }
     SwappedPair { edge, wins }
 }
+
+/// How far the net's scores at a stopping point are from what the net then plays out, by how many cards it had there.
+/// Column 0: stops. 1: sum of error on the card scored best. 2: sum of the mean error over all its cards.
+/// Column 3 to 5: the same for the squares by deal, kept in row 0: deals, sum of deal means, sum of squares (best less mean).
+pub fn stop_errors(net: Net, first: u64, deals: u64, seed: u64, worlds: u64) -> [[f64; 6]; 14] {
+    let out: [[f64; 6]; 14] = [[0.0; 6]; 14]
+    for k in first..first + deals {
+        let (deal, _) = make_deal(seed, k)
+        let rng = cards.rng.Xoshiro256.from_stream(seed + 1_000_000, k)
+        let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+        let gap: f64 = 0.0
+        let stops: f64 = 0.0
+        while st.phase == .Playing {
+            let me = st.current_seat()
+            let view = st.observation(me)
+            let legal = st.legal_moves()
+            if legal.len() >= 2 {
+                let space = view.undetermined_space()
+                for _ in 0..worlds {
+                    let (hands, _) = space.sample(mut rng)
+                    let world = view.world(hands, mut rng)
+                    let scan = legal
+                    while scan.pop_lowest() is .Some(card) {
+                        let game = world.clone()
+                        game.apply_play_legal(card)
+                        while game.phase == .Playing {
+                            let seat = game.current_seat()
+                            let l = game.legal_moves()
+                            if seat == me && l.len() >= 2 { break }
+                            game.apply_play_legal(net.choose(game.observation(seat), l))
+                        }
+                        if game.phase != .Playing { continue }
+                        let l = game.legal_moves()
+                        let s = net.scores(cards.trial.features(game.observation(me), l), l)
+                        let n = l.len().to_u64()
+                        let best: u64 = 0
+                        for i in 1..n { if s[i] > s[best] { best = i } }
+                        let all: f64 = 0.0
+                        let top: f64 = 0.0
+                        let each = l
+                        for i in 0..n {
+                            if each.pop_lowest() is .Some(c) {
+                                let end = game.clone()
+                                end.apply_play_legal(c)
+                                let e = s[i] - worth(net, end, me, .FullNet)
+                                all += e
+                                if i == best { top = e }
+                            }
+                        }
+                        out[n][0] += 1.0
+                        out[n][1] += top
+                        out[n][2] += all / n.to_f64()
+                        gap += top
+                        stops += 1.0
+                    }
+                }
+            }
+            let next = net.choose(view, legal)
+            st.apply_play_legal(next)
+        }
+        if stops > 0.0 {
+            let m = gap / stops
+            out[0][3] += 1.0
+            out[0][4] += m
+            out[0][5] += m * m
+        }
+    }
+    out
+}
