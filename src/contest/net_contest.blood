@@ -260,7 +260,8 @@ priv fn settled(o: Outcome, game: cards.hearts.HeartsState, me: cards.core.Seat)
 
 /// What `card`, just played by `me` in `start`, leads to when the hand stops at my next choice. The net plays the
 /// other cards and picks mine at the stop; `judge`, or the net itself, says what that one is worth. Both need five outputs.
-pub fn Net.outcome(net: Net, judge: Option<Net>, start: cards.hearts.HeartsState, me: cards.core.Seat, card: cards.core.Card) -> Outcome {
+/// With `known`, what the cards already taken settle replaces that guess; without it, the guess stands as the net gives it.
+pub fn Net.outcome(net: Net, judge: Option<Net>, known: bool, start: cards.hearts.HeartsState, me: cards.core.Seat, card: cards.core.Card) -> Outcome {
     let game = start.clone()
     while game.phase == .Playing {
         let seat = game.current_seat()
@@ -276,7 +277,7 @@ pub fn Net.outcome(net: Net, judge: Option<Net>, start: cards.hearts.HeartsState
                 let o = if judge is .Some(other) { other.outputs(x, legal)[best] } else { net.outputs(x, legal)[best] }
                 let trick: f64 = if game.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 }
                 let guess = Outcome { hearts: 13.0 * o[0], queen: sigmoid(o[4]), trick, my_moon: sigmoid(o[2]), other_moon: sigmoid(o[3]) }
-                return settled(guess, game, me)
+                return if known { settled(guess, game, me) } else { guess }
             }
             next = net.choose(view, legal)
         }
@@ -340,7 +341,7 @@ pub fn Net.look_choose(
         while scan.pop_lowest() is .Some(card) {
             let game = world.clone()
             game.apply_play_legal(card)
-            totals[row] += if look.known { net.outcome(judge, game, view.seat, card).edge() } else { worth(net, judge, game, view.seat, look.kind) }
+            totals[row] += if look.known { net.outcome(judge, look.known, game, view.seat, card).edge() } else { worth(net, judge, game, view.seat, look.kind) }
             row += 1
         }
     }
@@ -390,7 +391,7 @@ priv fn Net.focus_choose(
             while scan.pop_lowest() is .Some(card) {
                 let game = world.clone()
                 game.apply_play_legal(card)
-                totals[card.index_u64()] += if look.known { net.outcome(judge, game, view.seat, card).edge() } else { worth(net, judge, game, view.seat, look.kind) }
+                totals[card.index_u64()] += if look.known { net.outcome(judge, look.known, game, view.seat, card).edge() } else { worth(net, judge, game, view.seat, look.kind) }
             }
         }
         for _ in 0..m / 2 {

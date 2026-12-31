@@ -9,6 +9,8 @@ priv struct Job {
     count: u64
     seed: u64
     worlds: u64
+    /// Where a simulated hand stops, put what the taken cards settle in place of the net's guess.
+    known: bool
     net: cards.contest.Net
     judge: Option<cards.contest.Net>
 }
@@ -25,7 +27,9 @@ priv struct Part {
     input: std.bytes.Bytes
 }
 
-/// label OUT_PREFIX FIRST_DEAL DEALS SEED WORLDS NET [JUDGE]
+/// label OUT_PREFIX FIRST_DEAL DEALS SEED LOOK NET [JUDGE]
+///
+/// LOOK is known:W or short:W, as in `cards.trialplay`: W simulations a card, with or without the known facts.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         run() catch {
@@ -56,7 +60,7 @@ priv fn average(j: Job, view: cards.hearts.HeartsView, legal: cards.core.CardSet
         while scan.pop_lowest() is .Some(card) {
             let game = world.clone()
             game.apply_play_legal(card)
-            let o = j.net.outcome(j.judge, game, view.seat, card)
+            let o = j.net.outcome(j.judge, j.known, game, view.seat, card)
             sum[row].hearts += o.hearts
             sum[row].queen += o.queen
             sum[row].trick += o.trick
@@ -68,7 +72,11 @@ priv fn average(j: Job, view: cards.hearts.HeartsView, legal: cards.core.CardSet
     let k = n.to_f64()
     for row in 0..13u64 {
         let s = sum[row]
-        sum[row] = cards.contest.Outcome { hearts: s.hearts / k, queen: s.queen / k, trick: s.trick / k, my_moon: s.my_moon / k, other_moon: s.other_moon / k }
+        // The net's own guess can fall a little outside what a hand holds, and the trainer refuses that.
+        let hearts = s.hearts / k
+        if hearts < 0.0 { hearts = 0.0 }
+        if hearts > 13.0 { hearts = 13.0 }
+        sum[row] = cards.contest.Outcome { hearts, queen: s.queen / k, trick: s.trick / k, my_moon: s.my_moon / k, other_moon: s.other_moon / k }
     }
     sum
 }
@@ -186,13 +194,18 @@ priv fn write_files(base: str, parts: Vec<Part>, meta: str) needs { std.sys.Fs }
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
     let a = std.os.args()
     if a.len() != 6 && a.len() != 7 {
-        std.sys.Stdio.eprintln("usage: label OUT_PREFIX FIRST_DEAL DEALS SEED WORLDS NET [JUDGE]")
+        std.sys.Stdio.eprintln("usage: label OUT_PREFIX FIRST_DEAL DEALS SEED known:WORLDS|short:WORLDS NET [JUDGE]")
         return 2
     }
     let first = std.num.parse_u64(a[1])?
     let deals = std.num.parse_u64(a[2])?
     let seed = std.num.parse_u64(a[3])?
-    let worlds = std.num.parse_u64(a[4])?
+    let known = a[4].starts_with("known:")
+    if !known && !a[4].starts_with("short:") {
+        std.sys.Stdio.eprintln("LOOK is known:WORLDS or short:WORLDS")
+        return 2
+    }
+    let worlds = std.num.parse_u64(a[4][6..a[4].len()])?
     let file = std.sys.Fs.read(a[5])?
     let net = cards.contest.Net.load(file)?
     let sum = hex(std.crypto.sha256(file))
@@ -213,7 +226,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     while at < deals {
         let n: u64 = if deals - at < 10 { deals - at } else { 10 }
         let says = if judge is .Some(j) { Option<cards.contest.Net>.Some(j.duplicate()) } else { Option<cards.contest.Net>.None }
-        jobs.push(Job { first: first + at, count: n, seed, worlds, net: net.duplicate(), judge: says })
+        jobs.push(Job { first: first + at, count: n, seed, worlds, known, net: net.duplicate(), judge: says })
         at += n
     }
     let t0 = std.perf.now_ns()
@@ -221,7 +234,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
     let made = (std.perf.now_ns() - t0) / 1_000_000
     let n: u64 = 0
     for p in parts { n += p.rows }
-    let meta = "\"deals\":\"${deals}\",\"finish\":\"stop\",\"first_deal\":\"${first}\",\"format\":\"blood-cards-hearts\",\"judge_sha256\":\"${judge_sum}\",\"net_sha256\":\"${sum}\",\"passing\":\"none\",\"seed\":\"${seed}\",\"version\":\"2\",\"worlds\":\"${worlds}\""
+    let meta = "\"deals\":\"${deals}\",\"finish\":\"stop\",\"first_deal\":\"${first}\",\"format\":\"blood-cards-hearts\",\"known\":\"${known}\",\"judge_sha256\":\"${judge_sum}\",\"net_sha256\":\"${sum}\",\"passing\":\"none\",\"seed\":\"${seed}\",\"version\":\"2\",\"worlds\":\"${worlds}\""
     write_files(a[0], parts, meta)?
     std.sys.Stdio.write_out("decisions=$n simulate_ms=$made\n")?
     0
