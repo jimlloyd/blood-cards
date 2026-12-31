@@ -149,3 +149,20 @@ test "simulating: with no worlds, or one legal card, it answers as the heuristic
     }
     assert single > 0
 }
+
+test "simulating: with no possible arrangement, it answers as the heuristic does" {
+    let differs: u64 = 0
+    for seed in 0..80u64 {
+        let st = hand_at(seed, 4, .Hold, cards.hearts.HeartsRules.standard())
+        let view = st.observation(st.current_seat())
+        let legal = st.legal_moves()
+        for seat in cards.core.ALL_SEATS {
+            if seat != view.seat { view.hand_sizes[seat.index()] = 0 }
+        }
+        assert view.undetermined_space().count_u64() == 0
+        let want = cards.hearts.heuristic_play(view, legal)
+        assert simulated_play(view, legal, 9, mut cards.rng.Xoshiro256.from_seed(seed)) == want
+        if legal.lowest() is .Some(low) && low != want { differs += 1 }
+    }
+    assert differs > 0
+}
