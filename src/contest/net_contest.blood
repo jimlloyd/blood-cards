@@ -210,7 +210,8 @@ pub fn Net.look_choose(
     let top = totals[0]
     let row: u64 = 1
     while scan.pop_lowest() is .Some(card) {
-        if totals[row] > top {
+        // Sums of thirds: a tie must not turn on rounding.
+        if totals[row] > top + 1e-6 {
             top = totals[row]
             best = card
         }
@@ -256,7 +257,7 @@ priv fn Net.focus_choose(
             let scan = alive
             let worst = scan.pop_lowest() ?? cards.core.TWO_OF_CLUBS
             while scan.pop_lowest() is .Some(card) {
-                if totals[card.index_u64()] <= totals[worst.index_u64()] { worst = card }
+                if totals[card.index_u64()] <= totals[worst.index_u64()] + 1e-6 { worst = card }
             }
             alive = alive.without_card(worst)
         }
