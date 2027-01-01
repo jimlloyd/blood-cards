@@ -1,0 +1,175 @@
+namespace cards.net
+
+/// The widest layer that can be played. The widths themselves are read from the file.
+pub const MAX_WIDTH: u64 = 1024
+
+/// Numbers the net gives for each card: the hand's hearts over 13, then four log-odds: this trick, my moon, another's
+/// moon, the queen of spades.
+priv const OUTPUTS: u64 = 5
+/// Numbers `cards.data.net_input` gives for each card, and for the whole hand after the 52 cards.
+priv const PER_CARD: u64 = 10
+priv const WHOLE_HAND: u64 = 5
+priv const SUIT: u64 = 13 * PER_CARD
+/// The window reads 12 neighbouring ranks of a suit, which fit in 2 places.
+priv const WINDOW: u64 = 12 * PER_CARD
+priv const PLACES: u64 = 2
+
+/// One dense layer. `w` is stored by input: row `i` is what input `i` adds to every output, so an input of 0 costs nothing.
+priv struct Layer {
+    outs: u64
+    w: Vec<f32>
+    b: Vec<f32>
+}
+
+priv enum Body {
+    /// The trainer's `plain`: two hidden layers over the whole input.
+    Plain { first: Layer, second: Layer }
+    /// The trainer's `window12x2`: one window over each suit's ranks, its two places joined into one answer for the suit,
+    /// with the same weights for all four suits, then a dense layer over the suits and the whole hand.
+    Window { look: Layer, join: Layer, dense: Layer }
+}
+
+/// A trained Hearts net.
+pub struct Net {
+    priv body: Body
+    priv width: u64
+    /// The last layer, stored by output: only the legal cards' outputs are worked out.
+    priv last: Vec<f32>
+    priv last_bias: Vec<f32>
+}
+
+/// What becomes of a card: counts or chances, for the hand as a whole.
+@derive(Copy, Show)
+pub struct Outcome {
+    /// Hearts I take in the whole hand, those already taken included.
+    pub hearts: f64 = 0.0
+    /// The chance that I take the queen of spades.
+    pub queen: f64 = 0.0
+    /// The chance that I win this trick.
+    pub trick: f64 = 0.0
+    pub my_moon: f64 = 0.0
+    pub other_moon: f64 = 0.0
+}
+
+/// My edge in points: the other three players' average less mine, under the standard rules.
+pub fn Outcome.edge(o: Outcome) -> f64 {
+    (26.0 - 4.0 * (o.hearts + 13.0 * o.queen) + 156.0 * o.my_moon - 52.0 * o.other_moon) / 3.0
+}
+
+priv fn sigmoid(x: f64) -> f64 { 1.0 / (1.0 + (-x).exp()) }
+
+priv fn load_layer(file: [u8], name: str, ins: u64) -> Layer fails { std.Malformed } {
+    let b = read_tensor(file, "${name}.bias")?
+    let t = read_tensor(file, "${name}.weight")?
+    if b.shape.len() != 1 || b.shape[0] > MAX_WIDTH { fail std.Malformed { at: 0 } }
+    let outs = b.shape[0]
+    if t.shape != [outs, ins] { fail std.Malformed { at: 0 } }
+    let w: Vec<f32> = Vec.with_capacity(t.values.len())
+    for i in 0..ins { for o in 0..outs { w.push(t.values[o * ins + i]) } }
+    Layer { outs, w, b: b.values }
+}
+
+/// Reads a net the trainer saved as safetensors: `plain` or `window12x2`, with five outputs a card. Anything else is malformed.
+pub fn Net.load(file: [u8]) -> Net fails { std.Malformed } {
+    let (body, width, name) = if has_tensor(file, "look.weight")? {
+        let look = load_layer(file, "look", WINDOW)?
+        let join = load_layer(file, "join", PLACES * look.outs)?
+        let dense = load_layer(file, "dense", 4 * join.outs + WHOLE_HAND)?
+        let width = dense.outs
+        (Body.Window { look, join, dense }, width, "last")
+    } else {
+        let first = load_layer(file, "net.0", 4 * SUIT + WHOLE_HAND)?
+        let second = load_layer(file, "net.2", first.outs)?
+        let width = second.outs
+        (Body.Plain { first, second }, width, "net.4")
+    }
+    let last = read_tensor(file, "${name}.weight")?
+    let last_bias = read_tensor(file, "${name}.bias")?
+    if last.shape != [52 * OUTPUTS, width] || last_bias.shape != [52 * OUTPUTS] { fail std.Malformed { at: 0 } }
+    Net { body, width, last: last.values, last_bias: last_bias.values }
+}
+
+/// Adds to `sums` what one input of value `v` gives a layer.
+priv fn Layer.add(l: Layer, input: u64, v: f32, mut sums: [f32; 1024]) {
+    let outs = l.outs
+    let row = l.w[input * outs..(input + 1) * outs]
+    for j in 0..outs { sums[j] += v * row[j] }
+}
+
+/// A layer's outputs before anything has come in.
+priv fn Layer.start(l: Layer) -> [f32; 1024] {
+    let sums: [f32; 1024] = [0.0f32; 1024]
+    for j in 0..l.outs { sums[j] = l.b[j] }
+    sums
+}
+
+priv fn scaled(x: u8) -> f32 { x.to_f32() / 255.0f32 }
+
+/// The last hidden layer for the input `x`, before its negative numbers are dropped.
+priv fn Net.hidden(net: Net, x: [u8; 525]) -> [f32; 1024] {
+    match net.body {
+        .Plain { first, second } => {
+            let h = first.start()
+            for i in 0..525u64 { if x[i] != 0 { first.add(i, scaled(x[i]), mut h) } }
+            let g = second.start()
+            for i in 0..first.outs { if h[i] > 0.0f32 { second.add(i, h[i], mut g) } }
+            g
+        }
+        .Window { look, join, dense } => {
+            let g = dense.start()
+            for suit in 0..4u64 {
+                let t = join.start()
+                for place in 0..PLACES {
+                    let from = suit * SUIT + place * PER_CARD
+                    let h = look.start()
+                    for i in 0..WINDOW { if x[from + i] != 0 { look.add(i, scaled(x[from + i]), mut h) } }
+                    for i in 0..look.outs { if h[i] > 0.0f32 { join.add(place * look.outs + i, h[i], mut t) } }
+                }
+                for i in 0..join.outs { if t[i] > 0.0f32 { dense.add(suit * join.outs + i, t[i], mut g) } }
+            }
+            for i in 0..WHOLE_HAND {
+                if x[4 * SUIT + i] != 0 { dense.add(4 * join.outs + i, scaled(x[4 * SUIT + i]), mut g) }
+            }
+            g
+        }
+    }
+}
+
+/// What the net expects of each legal card, lowest first, for an input made by `cards.data.net_input`. Rows past the last
+/// legal card are left at 0.
+pub fn Net.outcomes(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [Outcome; 13] {
+    let g = net.hidden(x)
+    let width = net.width
+    let out: [Outcome; 13] = [Outcome {}; 13]
+    let scan = legal
+    for row in 0..13u64 {
+        let card = scan.pop_lowest() ?? break
+        let o: [f64; 5] = [0.0; 5]
+        for q in 0..OUTPUTS {
+            let at = card.index_u64() * OUTPUTS + q
+            let w = net.last[at * width..(at + 1) * width]
+            let sum: f32 = net.last_bias[at]
+            for j in 0..width { if g[j] > 0.0f32 { sum += g[j] * w[j] } }
+            o[q] = sum.to_f64()
+        }
+        out[row] = Outcome { hearts: 13.0 * o[0], trick: sigmoid(o[1]), my_moon: sigmoid(o[2]), other_moon: sigmoid(o[3]), queen: sigmoid(o[4]) }
+    }
+    out
+}
+
+/// The legal card with the highest edge by the net, the lowest card on a tie.
+pub fn Net.choose(net: Net, view: cards.hearts.HeartsView, legal: cards.core.CardSet) -> cards.core.Card {
+    let scan = legal
+    let best = scan.pop_lowest() ?? cards.core.TWO_OF_CLUBS
+    if scan.is_empty() { return best }
+    let all = net.outcomes(cards.data.net_input(view, legal), legal)
+    let top = all[0].edge()
+    for row in 1..13u64 {
+        let card = scan.pop_lowest() ?? break
+        if all[row].edge() > top {
+            top = all[row].edge()
+            best = card
+        }
+    }
+    best
+}

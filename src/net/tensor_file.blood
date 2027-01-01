@@ -1,0 +1,53 @@
+namespace cards.net
+
+/// One tensor of 32-bit floats, in the order the file stores it: the last dimension runs fastest.
+pub struct Tensor {
+    pub shape: Vec<u64>
+    pub values: Vec<f32>
+}
+
+/// The JSON header of a safetensors file, and where its data starts.
+priv fn header(file: [u8]) -> ([u8], u64) fails { std.Malformed } {
+    let r = std.bytes.Reader.new(file)
+    let n = r.u64_le() ?? 0
+    if n == 0 || file.len() < 8 || n > file.len() - 8 { fail std.Malformed { at: 0 } }
+    (file[8..8 + n], 8 + n)
+}
+
+/// Whether a safetensors file has a tensor called `name`.
+pub fn has_tensor(file: [u8], name: str) -> bool fails { std.Malformed } {
+    let (head, _) = header(file)?
+    let found = std.json.Cursor.new(head).opt_field(name) catch { _ => fail std.Malformed { at: 8 } }
+    found is .Some(_)
+}
+
+priv fn described(head: [u8], name: str) -> (Vec<u64>, u64, u64) fails { std.json.Bad, std.Malformed } {
+    let entry = std.json.Cursor.new(head).field(name)?
+    if entry.field("dtype")?.as_str()? != "F32" { fail std.Malformed { at: 8 } }
+    let shape: Vec<u64> = []
+    let dims = entry.field("shape")?
+    while dims.next_elem()? is .Some(d) { shape.push(d.as_u64()?) }
+    let offsets = entry.field("data_offsets")?
+    (shape, offsets.index(0)?.as_u64()?, offsets.index(1)?.as_u64()?)
+}
+
+/// Reads the tensor called `name` from a safetensors file. A file that has no such tensor, holds it as anything but
+/// 32-bit floats, or is too short for what its header says is malformed.
+pub fn read_tensor(file: [u8], name: str) -> Tensor fails { std.Malformed } {
+    let (head, start) = header(file)?
+    let (shape, from, to) = described(head, name) catch { _ => fail std.Malformed { at: 8 } }
+    let room = file.len() - start
+    if from > to || to > room { fail std.Malformed { at: start } }
+    // Divided down, not multiplied up: a made-up shape cannot overflow.
+    let left = (to - from) / 4
+    if (to - from) % 4 != 0 { fail std.Malformed { at: start } }
+    for d in shape {
+        if d == 0 || left % d != 0 { fail std.Malformed { at: start } }
+        left /= d
+    }
+    if left != 1 { fail std.Malformed { at: start } }
+    let r = std.bytes.Reader.new(file[start + from..start + to])
+    let values: Vec<f32> = Vec.with_capacity((to - from) / 4)
+    for _ in 0..(to - from) / 4 { values.push(f32.from_bits(r.u32_le() ?? 0)) }
+    Tensor { shape, values }
+}
