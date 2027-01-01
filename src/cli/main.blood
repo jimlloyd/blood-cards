@@ -79,7 +79,7 @@ priv fn usage_text() -> str {
       --baseline P                   Baseline player: the same choices
       --pass-dir D                   Passing in --mode contest: hold (default, no passing), left, right or across
       --candidate-pass W             How the candidate picks its three cards: heuristic (default), highest, random,
-                                     or careful with any of +queen +tops +voids +hearts (see PassCare)
+                                     or careful with any of +queen +tops +voids +hearts +long (see PassCare)
       --baseline-pass W              How the baseline picks its three cards: the same choices
       --out PREFIX                   Output prefix for --mode data (writes PREFIX.facts/input.safetensors)
       --trials N                     Number of hands/matches/deals to simulate (default: 10000)
@@ -164,7 +164,7 @@ priv fn parse_passer(s: str) -> cards.contest.Passer fails { CliError } {
     if s == "random" {
         return .Random
     }
-    let bad = "invalid passer '$s' (expected heuristic, highest, random, or careful and any of +queen, +tops, +voids, +hearts)"
+    let bad = "invalid passer '$s' (expected heuristic, highest, random, or careful and any of +queen, +tops, +voids, +hearts, +long)"
     let parts = s.split("+")
     if parts[0] != "careful" {
         fail CliError { msg: bad }
@@ -179,6 +179,8 @@ priv fn parse_passer(s: str) -> cards.contest.Passer fails { CliError } {
             care.voids = true
         } else if part == "hearts" {
             care.hearts = true
+        } else if part == "long" {
+            care.long = true
         } else {
             fail CliError { msg: bad }
         }
@@ -196,7 +198,8 @@ priv fn format_passer(p: cards.contest.Passer) -> str {
             let tops = if care.tops { "+tops" } else { "" }
             let voids = if care.voids { "+voids" } else { "" }
             let hearts = if care.hearts { "+hearts" } else { "" }
-            "careful${queen}${tops}${voids}${hearts}"
+            let long = if care.long { "+long" } else { "" }
+            "careful${queen}${tops}${voids}${hearts}${long}"
         }
     }
 }
