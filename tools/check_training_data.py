@@ -135,6 +135,29 @@ def legal_cards(hand, plays, trick, broken):
     return [0] if not plays else hand if broken else [c for c in hand if suit(c) != HEARTS] or hand
 
 
+def check_chances(rows, me, hand, legal, plays, taken, lead, trick, where):
+    """What the cards already settle about each legal card's five numbers: hearts, queen, trick, my moon, another's moon."""
+    need(not any(map(any, rows[len(legal):])), where, "chances past the legal cards")
+    for c, row in zip(legal, rows):
+        hearts, queen, *rest = row
+        need(all(0 <= v <= 1 + 1e-6 for v in [queen, *rest]), where, "chances", row)
+        loses = trick and (suit(c) != suit(trick[0]) or c < best(trick))
+        beaten_by = [k for k in range(52) if suit(k) == suit(c) and k > c and k not in plays and k not in hand]
+        need(loses and rest[0] < 1e-6 or not loses and (beaten_by and len(trick) < 3 or abs(rest[0] - 1) < 1e-6), where, "who wins the trick", c, row)
+        now = taken
+        if len(trick) == 3:  # I play last, so the cards say who takes the trick
+            full = trick + [c]
+            winner = (lead + full.index(best(full))) % 4
+            now = [cs + full * (s == winner) for s, cs in enumerate(taken)]
+        hearts_in = [sum(suit(k) == HEARTS for k in cs) for cs in now]
+        mine, others = hearts_in[me], sum(hearts_in) - hearts_in[me]
+        need(mine - 1e-5 <= hearts <= 13 - others + 1e-5, where, "hearts", c, row)
+        need(not any(QUEEN in cs for cs in now) or abs(queen - (QUEEN in now[me])) < 1e-6, where, "queen", c, row)
+        has = [sum(map(points, now[(me + k) % 4])) for k in range(4)]
+        need(not (rest[1] and any(has[1:])) and not (rest[2] and (has[0] or sum(map(bool, has[1:])) > 1)), where, "moons", c, row)
+        need(26 not in has or abs(rest[1 if has[0] == 26 else 2] - 1) < 1e-6, where, "a moon already shot", c, row)
+
+
 def check_decision(d, got, meta):
     """Rebuild one decision from its facts, and compare the input and the legal cards."""
     me, where = d["seat"], f"deal {d['deal']}, seat {d['seat']}, after {52 - d['plays'].count(255)} plays:"
@@ -185,20 +208,7 @@ def check_decision(d, got, meta):
 
     gone = [QUEEN in cs for cs in taken]
     if "chances" in d:
-        hearts_in = [sum(suit(c) == HEARTS for c in cs) for cs in taken]
-        mine, others = hearts_in[me], sum(hearts_in) - hearts_in[me]
-        need(not any(map(any, d["chances"][len(legal):])), where, "chances past the legal cards")
-        for c, row in zip(legal, d["chances"]):
-            hearts, queen, *rest = row
-            need(mine - 1e-5 <= hearts <= 13 - others + 1e-5 and all(0 <= v <= 1 + 1e-6 for v in [queen, *rest]), where, "chances", row)
-            need(not any(gone) or abs(queen - gone[me]) < 1e-6, where, "queen", row)
-            need(not (rest[1] and any(took[1:])) and not (rest[2] and (took[0] or sum(map(bool, took[1:])) > 1)), where, "moons", row)
-            if len(trick) == 3:  # I play last, so the cards say who wins the trick and what is in it
-                full = trick + [c]
-                win, more = best(full) == c, sum(suit(k) == HEARTS for k in full)
-                need(abs(rest[0] - win) < 1e-6, where, "who wins the trick", c, row)
-                need(mine + more * win - 1e-5 <= hearts <= 13 - others - more * (not win) + 1e-5, where, "hearts after the trick", c, row)
-                need(QUEEN not in full or abs(queen - win) < 1e-6, where, "queen after the trick", c, row)
+        check_chances(d["chances"], me, hand, legal, plays, taken, lead, trick, where)
         return
 
     n, worlds = sum(d["counts"][0][:28]), int(meta["worlds"])
