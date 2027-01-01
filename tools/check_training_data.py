@@ -188,11 +188,17 @@ def check_decision(d, got, meta):
         hearts_in = [sum(suit(c) == HEARTS for c in cs) for cs in taken]
         mine, others = hearts_in[me], sum(hearts_in) - hearts_in[me]
         need(not any(map(any, d["chances"][len(legal):])), where, "chances past the legal cards")
-        for row in d["chances"][:len(legal)]:
+        for c, row in zip(legal, d["chances"]):
             hearts, queen, *rest = row
             need(mine - 1e-5 <= hearts <= 13 - others + 1e-5 and all(0 <= v <= 1 + 1e-6 for v in [queen, *rest]), where, "chances", row)
             need(not any(gone) or abs(queen - gone[me]) < 1e-6, where, "queen", row)
             need(not (rest[1] and any(took[1:])) and not (rest[2] and (took[0] or sum(map(bool, took[1:])) > 1)), where, "moons", row)
+            if len(trick) == 3:  # I play last, so the cards say who wins the trick and what is in it
+                full = trick + [c]
+                win, more = best(full) == c, sum(suit(k) == HEARTS for k in full)
+                need(abs(rest[0] - win) < 1e-6, where, "who wins the trick", c, row)
+                need(mine + more * win - 1e-5 <= hearts <= 13 - others - more * (not win) + 1e-5, where, "hearts after the trick", c, row)
+                need(QUEEN not in full or abs(queen - win) < 1e-6, where, "queen after the trick", c, row)
         return
 
     n, worlds = sum(d["counts"][0][:28]), int(meta["worlds"])
