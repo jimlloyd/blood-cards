@@ -43,6 +43,7 @@ test "careful pass: five spades keep the queen and four don't" {
     assert careful_pass(hand("S:QJ542 H:93 C:AKQ D:432"), care) == hand("H:93 C:A")
     assert careful_pass(hand("S:QJ54 H:93 C:AKQ D:5432"), care) == hand("S:Q H:93")
     assert careful_pass(hand("S:AKQ54 H:93 C:AKQ D:432"), care) == hand("S:AK H:9")
+    assert careful_pass(hand("S:QJT98 C:5432 D:5432"), care) == hand("C:54 D:5")
 }
 
 test "careful pass: five spades keep the ace and the king, with the queen or without her" {
@@ -65,5 +66,5 @@ test "careful pass: a suit is emptied only if the passes left can do it" {
 
 test "careful pass: low hearts wait their turn, and the eight doesn't" {
     let care = PassCare { hearts: true }
-    assert careful_pass(hand("S:5432 H:8763 C:AK2 D:42"), care) == hand("H:8 C:AK")
+    assert careful_pass(hand("S:5432 H:8763 C:AKQ D:42"), care) == hand("H:8 C:AK")
 }

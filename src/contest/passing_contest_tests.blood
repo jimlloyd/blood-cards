@@ -89,3 +89,17 @@ test "passing contest: a contest passes in the direction it was given" {
         }
     }
 }
+
+test "passing contest: a careful passer takes the care it was given" {
+    let care = cards.hearts.PassCare { voids: true, hearts: true }
+    let differ: u64 = 0
+    for k in 0..50u64 {
+        let (deal, chance_seed) = make_deal(PASS_SEED, k)
+        let rng = cards.rng.Xoshiro256.from_seed(chance_seed)
+        let hand = deal.hands[0]
+        let passed = Passer.Careful { care }.choose(hand, mut rng)
+        assert passed == cards.hearts.careful_pass(hand, care)
+        if passed != cards.hearts.heuristic_pass(hand) { differ += 1 }
+    }
+    assert differ > 0
+}

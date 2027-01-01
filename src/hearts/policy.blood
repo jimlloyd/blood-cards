@@ -70,7 +70,8 @@ pub fn heuristic_pass(hand: cards.core.CardSet) -> cards.core.CardSet {
 /// What `careful_pass` does differently from `heuristic_pass`. With nothing set, the two pass the same cards.
 @derive(Copy, Eq, Show)
 pub struct PassCare {
-    /// With five or more spades, keep the queen, and the spades below her that protect her.
+    /// With five or more spades, keep the queen, and the spades below her that protect her. The ace and king still go
+    /// unless `tops` is set, so she can be left with fewer than five.
     pub queen: bool = false
     /// With five or more spades, keep the ace and the king of spades.
     pub tops: bool = false
