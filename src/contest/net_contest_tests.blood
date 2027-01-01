@@ -77,6 +77,24 @@ test "contest: a look passer sees its own hand and the direction, and nothing of
     }
 }
 
+test "contest: each side's pass from each seat is its own passer's, from that seat's hand and stream" {
+    let rules = cards.hearts.HeartsRules.standard()
+    let nets = [cards.net.made_net(1)?, cards.net.made_net(2)?]
+    let cfg = ContestConfig { deals: 1, pass_dir: .Right, candidate_pass: .Look { id: 1, worlds: 1 }, baseline_pass: .Random }
+    let c = build_chunks(.Heuristic, .Lowest, cfg, rules)[0]
+    let (deal, chance_seed) = make_deal(34, 0)
+    let (candidate, baseline) = deal_sides(c, deal, nets, chance_seed)
+    for seat in cards.core.ALL_SEATS {
+        let s = seat.index()
+        let view = cards.hearts.PassView { seat, hand: deal.hands[s], pass_dir: .Right, rules }
+        let a = cards.rng.Xoshiro256.from_stream(chance_seed, 52 + s)
+        let b = cards.rng.Xoshiro256.from_stream(chance_seed, 52 + s)
+        assert candidate.passes[s] == nets[1].look_pass(view, cards.hearts.highest_pass, 1, mut a)
+        assert baseline.passes[s] == cards.hearts.random_pass(deal.hands[s], mut b)
+        assert candidate.passes[s] != baseline.passes[s]
+    }
+}
+
 test "contest: both formats hand every player the nets" {
     let rules = cards.hearts.HeartsRules.standard()
     let nets = [wishing(true)?, wishing(false)?]

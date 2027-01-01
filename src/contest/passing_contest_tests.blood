@@ -90,6 +90,85 @@ test "passing contest: a contest passes in the direction it was given" {
     }
 }
 
+/// The scores of deal `k` of a contest, played by itself: the heuristic and the candidate's passer in the seats that `ours`
+/// marks, and the lowest card and the baseline's passer in the others.
+priv fn lone_game(cfg: ContestConfig, k: u64, ours: [bool; 4]) -> [i16; 4] {
+    let (deal, chance_seed) = make_deal(cfg.seed, k)
+    let players: [Player; 4] = [.Lowest; 4]
+    let passers: [Passer; 4] = [cfg.baseline_pass; 4]
+    for s in 0..4u64 {
+        if ours[s] {
+            players[s] = .Heuristic
+            passers[s] = cfg.candidate_pass
+        }
+    }
+    play_passed_hand(deal, players, passers, cfg.pass_dir, [], chance_seed, cards.hearts.HeartsRules.standard())
+}
+
+priv fn edge_of(unit: i64, sums: [i64]) -> Edge {
+    let out = Edge { deals: sums.len(), unit }
+    for x in sums {
+        out.sum += x
+        out.sum_sq += x * x
+    }
+    out
+}
+
+test "passing contest: both formats come to the same as playing each of their games by itself" {
+    let rules = cards.hearts.HeartsRules.standard()
+    let heuristic: Passer = .Heuristic
+    let random: Passer = .Random
+    let careful: Passer = .Careful { care: cards.hearts.PassCare { voids: true, long: true } }
+    let dirs: [cards.hearts.PassDirection; 4] = [.Hold, .Left, .Right, .Across]
+    for (candidate_pass, baseline_pass) in [(random, careful), (heuristic, random), (random, random)] {
+        for pass_dir in dirs {
+            let cfg = ContestConfig { deals: 40, seed: PASS_SEED, pass_dir, candidate_pass, baseline_pass }
+            let gains: Vec<i64> = []
+            let wins: Vec<i64> = []
+            let alone: Vec<i64> = []
+            let crowd: Vec<i64> = []
+            let overall: Vec<i64> = []
+            for k in 0..cfg.deals {
+                let gain: i64 = 0
+                let won: i64 = 0
+                for first in [true, false] {
+                    let ours: [bool; 4] = [!first; 4]
+                    ours[0] = first
+                    ours[k % 3 + 1] = first
+                    let scores = lone_game(cfg, k, ours)
+                    let margin: i64 = 0
+                    for s in 0..4u64 { margin += if ours[s] { -scores[s].to_i64() } else { scores[s].to_i64() } }
+                    gain += margin
+                    won += if margin > 0 { 2 } else if margin == 0 { 1 } else { 0 }
+                }
+                gains.push(gain)
+                wins.push(won)
+                let one: i64 = 0
+                let three: i64 = 0
+                for s in 0..4u64 {
+                    let ours: [bool; 4] = [false; 4]
+                    ours[s] = true
+                    let scores = lone_game(cfg, k, ours)
+                    one += score_sum(scores) - scores[s].to_i64() * 4
+                    let others: [bool; 4] = [true; 4]
+                    others[s] = false
+                    let turned = lone_game(cfg, k, others)
+                    three += turned[s].to_i64() * 4 - score_sum(turned)
+                }
+                alone.push(one)
+                crowd.push(three)
+                overall.push(one + three)
+            }
+            let pair = SwappedPair { edge: edge_of(4, gains), wins: edge_of(4, wins) }
+            let both = BothWays { alone: edge_of(12, alone), crowd: edge_of(12, crowd), overall: edge_of(24, overall) }
+            provide { std.tasks.PoolTasks } {
+                assert swapped_pair(.Heuristic, .Lowest, [], cfg, rules) == pair
+                assert both_ways(.Heuristic, .Lowest, [], cfg, rules) == both
+            }
+        }
+    }
+}
+
 test "passing contest: a careful passer takes the care it was given" {
     let care = cards.hearts.PassCare { voids: true, hearts: true }
     let differ: u64 = 0

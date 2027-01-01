@@ -93,15 +93,43 @@ pub fn play_passed_hand(
     chance_seed: u64,
     rules: cards.hearts.HeartsRules,
 ) -> [i16; 4] {
-    let state = cards.hearts.HeartsState.from_deal(deal, pass_dir, rules)
+    let passes = choose_passes(deal, passers, pass_dir, nets, chance_seed, rules)
+    play_chosen_passes(deal, players, passes, pass_dir, nets, chance_seed, rules)
+}
+
+/// The three cards each seat of `deal` passes, by its own passer. On `.Hold` the sets are empty.
+priv fn choose_passes(
+    deal: cards.deal.Deal4,
+    passers: [Passer; 4],
+    pass_dir: cards.hearts.PassDirection,
+    nets: [cards.net.Net],
+    chance_seed: u64,
+    rules: cards.hearts.HeartsRules,
+) -> [cards.core.CardSet; 4] {
+    let passes: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
     if pass_dir != .Hold {
-        let passes: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
         for seat in cards.core.ALL_SEATS {
             let s = seat.index()
             let rng = cards.rng.Xoshiro256.from_stream(chance_seed, PASS_STREAM + s)
             let view = cards.hearts.PassView { seat, hand: deal.hands[s], pass_dir, rules }
             passes[s] = passers[s].choose(nets, view, mut rng)
         }
+    }
+    passes
+}
+
+/// Plays a single Hearts hand as `play_passed_hand` does, with the cards each seat passes already chosen.
+priv fn play_chosen_passes(
+    deal: cards.deal.Deal4,
+    players: [Player; 4],
+    passes: [cards.core.CardSet; 4],
+    pass_dir: cards.hearts.PassDirection,
+    nets: [cards.net.Net],
+    chance_seed: u64,
+    rules: cards.hearts.HeartsRules,
+) -> [i16; 4] {
+    let state = cards.hearts.HeartsState.from_deal(deal, pass_dir, rules)
+    if pass_dir != .Hold {
         state.apply_passes_legal(passes)
     }
     while state.phase == .Playing {
@@ -229,17 +257,37 @@ priv struct Side {
     passer: Passer
 }
 
+/// A side at one deal: who plays its cards, and the cards it passes from each seat. A seat's pass is the same in every game
+/// of the deal, and both formats put each side in every seat, so all four are chosen once, before the first game.
+@derive(Copy)
+priv struct DealtSide {
+    player: Player
+    passes: [cards.core.CardSet; 4]
+}
+
+/// The candidate and the baseline at `deal`.
+priv fn deal_sides(
+    c: ContestChunk,
+    deal: cards.deal.Deal4,
+    nets: [cards.net.Net],
+    chance_seed: u64,
+) -> (DealtSide, DealtSide) {
+    let ours = choose_passes(deal, [c.candidate.passer; 4], c.pass_dir, nets, chance_seed, c.rules)
+    let theirs = choose_passes(deal, [c.baseline.passer; 4], c.pass_dir, nets, chance_seed, c.rules)
+    (DealtSide { player: c.candidate.player, passes: ours }, DealtSide { player: c.baseline.player, passes: theirs })
+}
+
 /// Plays `deal` once with a side in each seat.
 priv fn ContestChunk.play(
     c: ContestChunk,
     deal: cards.deal.Deal4,
-    sides: [Side; 4],
+    sides: [DealtSide; 4],
     nets: [cards.net.Net],
     chance_seed: u64,
 ) -> [i16; 4] {
     let players: [Player; 4] = [sides[0].player, sides[1].player, sides[2].player, sides[3].player]
-    let passers: [Passer; 4] = [sides[0].passer, sides[1].passer, sides[2].passer, sides[3].passer]
-    play_passed_hand(deal, players, passers, c.pass_dir, nets, chance_seed, c.rules)
+    let passes: [cards.core.CardSet; 4] = [sides[0].passes[0], sides[1].passes[1], sides[2].passes[2], sides[3].passes[3]]
+    play_chosen_passes(deal, players, passes, c.pass_dir, nets, chance_seed, c.rules)
 }
 
 priv fn make_deal(seed: u64, deal_no: u64) -> (cards.deal.Deal4, u64) {
@@ -293,14 +341,15 @@ priv fn run_swapped_chunk(c: ContestChunk, nets: [cards.net.Net]) -> SwappedPair
         let mate: u64 = rem + 1
         let o1: u64 = if rem == 0 { 2 } else { 1 }
         let o2: u64 = if rem == 2 { 2 } else { 3 }
+        let (candidate, baseline) = deal_sides(c, deal, nets, chance_seed)
 
-        let p1: [Side; 4] = [c.baseline; 4]
-        p1[0] = c.candidate
-        p1[mate] = c.candidate
+        let p1: [DealtSide; 4] = [baseline; 4]
+        p1[0] = candidate
+        p1[mate] = candidate
 
-        let p2: [Side; 4] = [c.candidate; 4]
-        p2[0] = c.baseline
-        p2[mate] = c.baseline
+        let p2: [DealtSide; 4] = [candidate; 4]
+        p2[0] = baseline
+        p2[mate] = baseline
 
         let s1 = c.play(deal, p1, nets, chance_seed)
         let s2 = c.play(deal, p2, nets, chance_seed)
@@ -326,19 +375,20 @@ priv fn run_both_ways_chunk(c: ContestChunk, nets: [cards.net.Net]) -> BothWays 
     for i in 0..c.count {
         let deal_no: u64 = c.start_deal + i
         let (deal, chance_seed) = make_deal(c.seed, deal_no)
+        let (candidate, baseline) = deal_sides(c, deal, nets, chance_seed)
 
         let alone_sum: i64 = 0
         for seat_idx in 0..4u64 {
-            let players: [Side; 4] = [c.baseline; 4]
-            players[seat_idx] = c.candidate
+            let players: [DealtSide; 4] = [baseline; 4]
+            players[seat_idx] = candidate
             let scores = c.play(deal, players, nets, chance_seed)
             alone_sum += score_sum(scores) - scores[seat_idx].to_i64() * 4
         }
 
         let crowd_sum: i64 = 0
         for seat_idx in 0..4u64 {
-            let players: [Side; 4] = [c.candidate; 4]
-            players[seat_idx] = c.baseline
+            let players: [DealtSide; 4] = [candidate; 4]
+            players[seat_idx] = baseline
             let scores = c.play(deal, players, nets, chance_seed)
             crowd_sum += scores[seat_idx].to_i64() * 4 - score_sum(scores)
         }
