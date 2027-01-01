@@ -67,6 +67,87 @@ pub fn heuristic_pass(hand: cards.core.CardSet) -> cards.core.CardSet {
     top_three(hand, { c => pass_danger_score(c) })
 }
 
+/// What `careful_pass` does differently from `heuristic_pass`. With nothing set, the two pass the same cards.
+@derive(Copy, Eq, Show)
+pub struct PassCare {
+    /// With five or more spades, keep the queen, and the spades below her that protect her.
+    pub queen: bool = false
+    /// With five or more spades, keep the ace and the king of spades.
+    pub tops: bool = false
+    /// After the spades that must go, empty clubs or diamonds if the passes left can do it.
+    pub voids: bool = false
+    /// Hearts below the eight are no more urgent to pass than other cards of their rank.
+    pub hearts: bool = false
+}
+
+priv const SPADES_TO_KEEP: u8 = 5
+
+/// The cards of clubs or diamonds to pass so that the suit is empty, using at most `room` passes, or an empty set. If both
+/// suits fit, it's the one with the higher top card, then the longer one, then clubs.
+priv fn suit_to_empty(hand: cards.core.CardSet, room: u8) -> cards.core.CardSet {
+    let best = cards.core.CardSet.empty()
+    let best_score: u8 = 0
+    for suit in [cards.core.Suit.Clubs, .Diamonds] {
+        let held = hand.cards_of_suit(suit)
+        if held.len() <= room {
+            if held.highest_in_suit(suit) is .Some(top) {
+                let score: u8 = top.rank().to_u8() * 4 + held.len()
+                if score > best_score {
+                    best = held
+                    best_score = score
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The heuristic pass with `care`.
+pub fn careful_pass(hand: cards.core.CardSet, care: PassCare) -> cards.core.CardSet {
+    let many = hand.suit_len(.Spades) >= SPADES_TO_KEEP
+    let keep_queen = care.queen && many && hand.contains(cards.core.QUEEN_OF_SPADES)
+    let kept = cards.core.CardSet.empty()
+    let must_go = cards.core.CardSet.empty()
+    let spades = hand.cards_of_suit(.Spades)
+    while spades.pop_lowest() is .Some(c) {
+        let keep = if c.rank() > .Queen { care.tops && many } else { keep_queen }
+        if keep {
+            kept.insert(c)
+        } else if c.rank() >= .Queen {
+            must_go.insert(c)
+        }
+    }
+
+    let chosen = must_go
+    while care.voids {
+        let suit = suit_to_empty(hand.difference(chosen), 3 - chosen.len())
+        if suit.is_empty() {
+            break
+        }
+        chosen = chosen.union(suit)
+    }
+
+    while chosen.len() < 3 {
+        let pool = hand.difference(chosen).difference(kept)
+        // A hand that is nearly all spades has to pass some of those it would keep.
+        let scan = if pool.is_empty() { hand.difference(chosen) } else { pool }
+        let best_card = cards.core.TWO_OF_CLUBS
+        let best_score: u8 = 0
+        let first: bool = true
+        while scan.pop_lowest() is .Some(c) {
+            let low_heart = care.hearts && c.suit() == .Hearts && c.rank() < .Eight
+            let score = if low_heart { c.rank().to_u8() } else { pass_danger_score(c) }
+            if first || score > best_score {
+                best_card = c
+                best_score = score
+                first = false
+            }
+        }
+        chosen.insert(best_card)
+    }
+    chosen
+}
+
 priv fn lowest_rank_card(set: cards.core.CardSet) -> cards.core.Card {
     let scan: cards.core.CardSet = set
     let best = scan.pop_lowest() ?? cards.core.TWO_OF_CLUBS
