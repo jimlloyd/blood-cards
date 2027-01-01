@@ -54,21 +54,34 @@ test "players: a pass that isn't one is named" {
     }
 }
 
+priv fn passer_refusal(s: str) -> str {
+    let files: Vec<str> = []
+    let _ = parse_passer(s, mut files) catch { CliError { msg } => return msg }
+    ""
+}
+
 test "players: a careful passer is named with what it takes care of" {
-    let some = parse_passer("careful+voids+queen")?
+    let files: Vec<str> = []
+    let some = parse_passer("careful+voids+queen", mut files)?
     assert some == .Careful { care: cards.hearts.PassCare { queen: true, voids: true } }
-    assert format_passer(some) == "careful+queen+voids"
-    assert parse_passer("careful")? == .Careful { care: cards.hearts.PassCare {} }
+    assert format_passer(some, files) == "careful+queen+voids"
+    assert parse_passer("careful", mut files)? == .Careful { care: cards.hearts.PassCare {} }
     let all = "careful+queen+tops+voids+hearts+long"
-    assert format_passer(parse_passer(all)?) == all
-    for s in ["careful+", "careful+luck", "queen", "heuristic+queen"] {
-        let why = ""
-        let _ = parse_passer(s) catch {
-            CliError { msg } => {
-                why = msg
-                .Heuristic
-            }
-        }
-        assert why.contains(s)
+    assert format_passer(parse_passer(all, mut files)?, files) == all
+    for s in ["careful+", "careful+luck", "queen", "heuristic+queen"] { assert passer_refusal(s).contains(s) }
+}
+
+test "players: a look passer is its number of hands and its file, which is numbered with the players' files" {
+    let opts = parse_args([
+        "--mode", "contest", "--candidate", "net:0:a", "--candidate-pass", "look:2:/d/b:c", "--baseline", "net:0:a",
+        "--baseline-pass", "look:1:d", "--pass-dir", "left",
+    ])?
+    assert opts.candidate_pass == .Look { id: 1, worlds: 2 } && opts.baseline_pass == .Look { id: 3, worlds: 1 }
+    assert opts.net_files == ["a", "/d/b:c", "a", "d"]
+    let cfg = cards.contest.ContestConfig { pass_dir: .Left, candidate_pass: opts.candidate_pass, baseline_pass: opts.baseline_pass }
+    assert format_passing(cfg, opts.net_files) == " | pass=left, candidate look:2:/d/b:c vs baseline look:1:d"
+    for s in ["look:", "look:5", "look:5:", "look::a", "look:x:a", "look:-1:a", "look:0:a", "look"] {
+        assert passer_refusal(s).contains("look:N:FILE") && passer_refusal(s).contains(s)
     }
+    assert passer_refusal("look:18446744073709551616:a").contains("passer parameter overflow")
 }

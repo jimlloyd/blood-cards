@@ -50,6 +50,33 @@ test "contest: a net player is the net with its number, looking ahead as far as 
     assert apart > 15
 }
 
+test "contest: a look passer sees its own hand and the direction, and nothing of the others' hands" {
+    let rules = cards.hearts.HeartsRules.standard()
+    let nets = [wishing(true)?, cards.net.made_net(1)?]
+    for k in 0..4u64 {
+        let (deal, chance_seed) = make_deal(33, k)
+        let pass_dir = DIRS[k % 3]
+        let passers: [Passer; 4] = [.Highest; 4]
+        passers[k] = .Look { id: 1, worlds: 2 }
+        let view = cards.hearts.PassView { seat: cards.core.ALL_SEATS[k], hand: deal.hands[k], pass_dir, rules }
+        let mine = nets[1].look_pass(view, cards.hearts.highest_pass, 2, mut cards.rng.Xoshiro256.from_stream(chance_seed, 52 + k))
+        // The same hand for the passer, with the other three hands moved round by one seat.
+        let moved = deal
+        let (a, b, c) = ((k + 1) % 4, (k + 2) % 4, (k + 3) % 4)
+        moved.hands[a] = deal.hands[b]
+        moved.hands[b] = deal.hands[c]
+        moved.hands[c] = deal.hands[a]
+        for d in [deal, moved] {
+            let passes: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
+            for s in 0..4u64 { passes[s] = if s == k { mine } else { cards.hearts.highest_pass(d.hands[s]) } }
+            let state = cards.hearts.HeartsState.from_deal(d, pass_dir, rules)
+            state.apply_passes_legal(passes)
+            let want = cards.hearts.play_hand_heuristic(mut state)
+            assert play_passed_hand(d, [.Heuristic; 4], passers, pass_dir, nets, chance_seed, rules) == want
+        }
+    }
+}
+
 test "contest: both formats hand every player the nets" {
     let rules = cards.hearts.HeartsRules.standard()
     let nets = [wishing(true)?, wishing(false)?]

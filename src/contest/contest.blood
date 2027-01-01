@@ -46,15 +46,25 @@ pub enum Passer {
     Highest
     Random
     Careful { care: cards.hearts.PassCare }
+    /// A trained net, number `id` of the nets the contest is given, looking ahead from every pass, through `worlds`
+    /// arrangements (at least 1) to begin with. It supposes that the other three pass their highest cards.
+    Look { id: u64, worlds: u64 }
 }
 
-/// The three cards `p` passes from `hand`.
-pub fn Passer.choose(p: Passer, hand: cards.core.CardSet, mut rng: cards.rng.Xoshiro256) -> cards.core.CardSet {
+/// The three cards `p` passes, using only `view` and the choice's RNG stream. `nets` holds the nets that a `.Look` passer
+/// names.
+pub fn Passer.choose(
+    p: Passer,
+    nets: [cards.net.Net],
+    view: cards.hearts.PassView,
+    mut rng: cards.rng.Xoshiro256,
+) -> cards.core.CardSet {
     match p {
-        .Heuristic => cards.hearts.heuristic_pass(hand)
-        .Highest => cards.hearts.highest_pass(hand)
-        .Random => cards.hearts.random_pass(hand, mut rng)
-        .Careful { care } => cards.hearts.careful_pass(hand, care)
+        .Heuristic => cards.hearts.heuristic_pass(view.hand)
+        .Highest => cards.hearts.highest_pass(view.hand)
+        .Random => cards.hearts.random_pass(view.hand, mut rng)
+        .Careful { care } => cards.hearts.careful_pass(view.hand, care)
+        .Look { id, worlds } => nets[id].look_pass(view, cards.hearts.highest_pass, worlds, mut rng)
     }
 }
 
@@ -86,9 +96,11 @@ pub fn play_passed_hand(
     let state = cards.hearts.HeartsState.from_deal(deal, pass_dir, rules)
     if pass_dir != .Hold {
         let passes: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
-        for s in 0..4u64 {
+        for seat in cards.core.ALL_SEATS {
+            let s = seat.index()
             let rng = cards.rng.Xoshiro256.from_stream(chance_seed, PASS_STREAM + s)
-            passes[s] = passers[s].choose(deal.hands[s], mut rng)
+            let view = cards.hearts.PassView { seat, hand: deal.hands[s], pass_dir, rules }
+            passes[s] = passers[s].choose(nets, view, mut rng)
         }
         state.apply_passes_legal(passes)
     }
@@ -150,7 +162,7 @@ pub fn Edge.std_error(e: Edge) -> f64 {
 }
 
 /// Configuration selecting which deals a contest plays, and how cards are passed in them.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ContestConfig {
     pub deals: u64 = 10_000
     pub seed: u64 = 1
