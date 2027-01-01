@@ -17,9 +17,10 @@ from math import comb
 from safetensors.torch import load_file
 
 HEARTS, QUEEN = 2, 49
-SIZE = {"U8": 1, "U16": 2, "U32": 4}
+SIZE = {"U8": 1, "U16": 2, "U32": 4, "F32": 4}
+LABEL = {"1": {"counts": ("U16", [13, 30])}, "2": {"chances": ("F32", [13, 5])}}
 FACTS = {
-    "counts": ("U16", [13, 30]), "deal": ("U32", []), "seat": ("U8", []), "leader": ("U8", []),
+    "deal": ("U32", []), "seat": ("U8", []), "leader": ("U8", []),
     "hand": ("U8", [13]), "passed": ("U8", [3]), "received": ("U8", [3]), "pass_dir": ("U8", []),
     "legal": ("U8", [13]), "plays": ("U8", [52]),
 }
@@ -56,7 +57,11 @@ def load(path, want):
     need(size % 8 == 0 and raw[8:9] == b"{", path, "header")
     head, data = json.loads(raw[8:8 + size]), raw[8 + size:]
     meta, tensors, at = head.pop("__metadata__"), load_file(path), 0
-    need(list(meta) == META, path, "metadata", meta)
+    version = meta.get("version")
+    need(version in LABEL and list(meta) == META + ["net_sha256"] * (version == "2"), path, "metadata", meta)
+    need((meta["playout"] == "net") == (version == "2"), path, "playout", meta["playout"])
+    if want is FACTS:
+        want = LABEL[version] | FACTS
     need(list(head) == list(want), path, "tensors", list(head))
     for name, t in head.items():
         start, end = t["data_offsets"]
@@ -178,12 +183,23 @@ def check_decision(d, got, meta):
     took = [sum(map(points, taken[(me + k) % 4])) for k in range(4)]
     need(got[520:] == [9 * p for p in took] + [255 * broken], where, "input, the hand", got[520:])
 
+    gone = [QUEEN in cs for cs in taken]
+    if "chances" in d:
+        hearts_in = [sum(suit(c) == HEARTS for c in cs) for cs in taken]
+        mine, others = hearts_in[me], sum(hearts_in) - hearts_in[me]
+        need(not any(map(any, d["chances"][len(legal):])), where, "chances past the legal cards")
+        for row in d["chances"][:len(legal)]:
+            hearts, queen, *rest = row
+            need(mine - 1e-5 <= hearts <= 13 - others + 1e-5 and all(0 <= v <= 1 + 1e-6 for v in [queen, *rest]), where, "chances", row)
+            need(not any(gone) or abs(queen - gone[me]) < 1e-6, where, "queen", row)
+            need(not (rest[1] and any(took[1:])) and not (rest[2] and (took[0] or sum(map(bool, took[1:])) > 1)), where, "moons", row)
+        return
+
     n, worlds = sum(d["counts"][0][:28]), int(meta["worlds"])
     need(0 < n <= worlds and (n == worlds or meta["playout"] == "heuristic") and not any(map(any, d["counts"][len(legal):])),
          where, "simulations", n)
     for row in d["counts"][:len(legal)]:
         need(sum(row[:28]) == n and row[28] <= n and not any(row[:took[0]]), where, "counts", row)
-        gone = [QUEEN in cs for cs in taken]
         need(sum(row[14:27]) <= row[29] <= sum(row[13:27]) and (not any(gone) or row[29] == n * gone[me]), where, "queen", row)
         need(not (row[27] and took[0]) and not (row[26] and any(took[1:])), where, "moons", row)
 
@@ -191,7 +207,7 @@ def check_decision(d, got, meta):
 def check(prefix, sample):
     meta, facts = load(prefix + ".facts.safetensors", FACTS)
     meta_x, x = load(prefix + ".input.safetensors", {"input": ("U8", [525])})
-    need(meta == meta_x and (meta["format"], meta["version"]) == ("blood-cards-hearts", "1"), prefix, meta, meta_x)
+    need(meta == meta_x and meta["format"] == "blood-cards-hearts", prefix, meta, meta_x)
     n, deals = len(x["input"]), facts["deal"].tolist()
     first = int(meta["first_deal"])
     need(n == len(deals) and deals == sorted(deals), prefix, "order")

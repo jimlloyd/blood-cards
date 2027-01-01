@@ -49,7 +49,7 @@ test "net input: every column, with the chances from a list of the arrangements 
     let deals: Vec<u64> = [435, 763, 1111, 1123]    // floating point gets a half wrong in each
     for k in 300..324u64 { deals.push(k) }
     for deal_no in deals {
-        for d in play_deal(DataConfig { seed: 35, worlds: 1, passing: .Rotate }, deal_no) {
+        for d in play_deal(DataConfig { seed: 35, worlds: 1, passing: .Rotate }, [], deal_no) {
             let space = d.view.undetermined_space()
             let total = space.count_u64()
             let held = space.holder_counts()

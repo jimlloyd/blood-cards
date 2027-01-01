@@ -70,6 +70,9 @@ priv fn window() -> Vec<Made> {
     t
 }
 
+/// A small net with made-up weights, for the tests of what uses one: 0 is a `plain` net, 1 a `window12x2`.
+pub fn made_net(which: u64) -> Net fails { std.Malformed } { Net.load(file_of(if which == 0 { plain() } else { window() }, "F32"))? }
+
 priv fn refused(file: [u8]) -> bool {
     let _ = Net.load(file) catch { std.Malformed { .. } => return true }
     false
@@ -240,4 +243,13 @@ test "net: a header that doesn't fit its data is refused, whatever it claims" {
     long.push_u64_le(18_446_744_073_709_551_615)
     long.push_str("{}")
     assert refused(long.view_of())
+}
+
+test "net: it knows the hash of its file" {
+    let file = file_of(window(), "F32")
+    let back = std.bytes.Bytes.new()
+    let net = Net.load(file)?
+    let _ = back.push_hex_decoded(net.sha256)?
+    assert back.into_vec() == std.crypto.sha256(file).to_vec()
+    assert net.sha256.len() == 64 && net.sha256 == net.sha256.lower()
 }

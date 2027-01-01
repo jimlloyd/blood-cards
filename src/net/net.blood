@@ -36,6 +36,8 @@ pub struct Net {
     /// The last layer, stored by output: only the legal cards' outputs are worked out.
     priv last: Vec<f32>
     priv last_bias: Vec<f32>
+    /// The SHA-256 of the file it was read from, in hex.
+    pub sha256: str
 }
 
 /// What becomes of a card: counts or chances, for the hand as a whole.
@@ -69,6 +71,12 @@ priv fn load_layer(file: [u8], name: str, ins: u64) -> Layer fails { std.Malform
     Layer { outs, w, b: b.values }
 }
 
+priv fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
 /// Reads a net the trainer saved as safetensors: `plain` or `window12x2`, with five outputs a card. Anything else is malformed.
 pub fn Net.load(file: [u8]) -> Net fails { std.Malformed } {
     let (body, width, name) = if has_tensor(file, "look.weight")? {
@@ -86,7 +94,7 @@ pub fn Net.load(file: [u8]) -> Net fails { std.Malformed } {
     let last = read_tensor(file, "${name}.weight")?
     let last_bias = read_tensor(file, "${name}.bias")?
     if last.shape != [52 * OUTPUTS, width] || last_bias.shape != [52 * OUTPUTS] { fail std.Malformed { at: 0 } }
-    Net { body, width, last: last.values, last_bias: last_bias.values }
+    Net { body, width, last: last.values, last_bias: last_bias.values, sha256: hex(std.crypto.sha256(file)) }
 }
 
 /// Adds to `sums` what one input of value `v` gives a layer.
