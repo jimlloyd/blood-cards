@@ -3,11 +3,20 @@ namespace cards.net
 priv fn test_net(tensors: [Made]) -> Net fails { std.Malformed } { Net.load(file_of(tensors, "F32"))? }
 
 /// Hands played with random cards, one state for each time a seat has a choice in trick `from` or later.
-priv fn choices_from(from: u8, hands: u64, seed: u64) -> Vec<cards.hearts.HeartsState> {
+priv fn choices_from(from: u8, hands: u64, seed: u64) -> Vec<cards.hearts.HeartsState> { passed_choices(.Hold, from, hands, seed) }
+
+/// The same, after a pass.
+priv fn passed_choices(dir: cards.hearts.PassDirection, from: u8, hands: u64, seed: u64) -> Vec<cards.hearts.HeartsState> {
     let out: Vec<cards.hearts.HeartsState> = []
     let rng = cards.rng.Xoshiro256.from_seed(seed)
     for _ in 0..hands {
-        let st = cards.hearts.HeartsState.single_hand(cards.deal.Deal4.random_fast(mut rng), cards.hearts.HeartsRules.standard())
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        let st = cards.hearts.HeartsState.from_deal(deal, dir, cards.hearts.HeartsRules.standard())
+        if dir != .Hold {
+            let out: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
+            for s in 0..4u64 { out[s] = cards.hearts.heuristic_pass(deal.hands[s]) }
+            st.apply_passes_legal(out)
+        }
         while st.phase == .Playing {
             let legal = st.legal_moves()
             if st.trick_no >= from && legal.len() >= 2 { out.push(st.clone()) }
@@ -165,6 +174,35 @@ test "look: every card is averaged over the same arrangements, all of them when 
         }
     }
     assert few > 20 && many > 20
+}
+
+test "look: after a pass, every card still meets the same arrangements, hidden passes and all" {
+    let net = test_net(window())?
+    // How often a new draw of the hidden passes would have changed an answer. If it never did, this would prove nothing.
+    let luck: u64 = 0
+    for dir in [cards.hearts.PassDirection.Left, cards.hearts.PassDirection.Right, cards.hearts.PassDirection.Across] {
+        for st in passed_choices(dir, 0, 40, 12) {
+            let view = st.observation(st.current_seat())
+            let legal = st.legal_moves()
+            let rng = cards.rng.Xoshiro256.from_seed(13)
+            let space = view.undetermined_space()
+            if space.count_u64() <= 1 { continue }
+            let (hands, _) = space.sample(mut rng)
+            let world = view.world(hands, mut rng)
+            let other = view.world(hands, mut rng)
+            let got = net.look_ahead(view, legal, 1, mut cards.rng.Xoshiro256.from_seed(13))
+            for row in 0..legal.len().to_u64() {
+                let card = cards.net.card_at(legal, row)
+                let (a, b) = (world.clone(), other.clone())
+                a.apply_play_legal(card)
+                b.apply_play_legal(card)
+                let want = follow(net, a, view.seat, card)
+                assert same(got[row], want)
+                if row > 0 && !same(want, follow(net, b, view.seat, card)) { luck += 1 }
+            }
+        }
+    }
+    assert luck > 20
 }
 
 test "look: the card with the best average is played, and with no arrangements the net's own" {

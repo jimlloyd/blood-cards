@@ -23,11 +23,19 @@ test "data options: good ones reach the config" {
     }
 }
 
+test "data options: a net is a playout, and its file is kept" {
+    let opts = parse_args(data_args(["--out", "d/a", "--playout", "net:/d/b:c.safetensors", "--worlds", "40"]))?
+    assert data_config(opts).playout == .Net { id: 0 } && data_config(opts).worlds == 40
+    assert opts.net_files == ["/d/b:c.safetensors"]
+    let last = parse_args(data_args(["--out", "d/a", "--playout", "net:a", "--playout", "net:b"]))?
+    assert last.playout == .Net { id: 1 } && last.net_files == ["a", "b"]
+}
+
 test "data options: bad ones are named" {
     assert refusal([]).contains("--out")
     assert refusal(["--out", "a", "--game", "spades"]).contains("hearts")
     assert refusal(["--out", "a", "--passing", "left"]).contains("--passing")
-    assert refusal(["--out", "a", "--playout", "net"]).contains("--playout")
+    for bad in ["net", "net:", "nets:a"] { assert refusal(["--out", "a", "--playout", bad.clone()]).contains("--playout '$bad'") }
     assert refusal(["--out", "a", "--worlds", "many"]).contains("--worlds")
     assert refusal(["--out", "a", "--first-deal", "-1"]).contains("--first-deal")
     assert refusal(["--out", "a", "--worlds", "65536"]).contains("65535")

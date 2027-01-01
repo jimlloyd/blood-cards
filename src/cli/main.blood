@@ -33,7 +33,7 @@ priv struct CliOpts {
     contest: ContestKind = .Swapped
     candidate: Option<cards.contest.Player> = .None
     baseline: Option<cards.contest.Player> = .None
-    /// The net files the players name, in order: player `.Net { id }` has number `id`.
+    /// The net files the players and the playout name, in order: `.Net { id }` has number `id`.
     net_files: Vec<str> = []
     out_prefix: Option<str> = .None
     trials: u64 = 10_000
@@ -41,7 +41,7 @@ priv struct CliOpts {
     seed: u64 = 42
     worlds: u64 = 100
     passing: cards.data.Passing = .None
-    playout: cards.sim.PolicyKind = .Heuristic
+    playout: cards.data.Playout = .Heuristic
     chunks: u64 = 0
     policy: cards.sim.PolicyKind = .Heuristic
     deal_mode: cards.sim.DealMode = .IndexedU128
@@ -80,7 +80,8 @@ priv fn usage_text() -> str {
       --seed S                       64-bit master RNG seed (default: 42)
       --worlds W                     Simulated worlds per decision for --mode data, 1..65535 (default: 100)
       --passing none|rotate          Passing mode for --mode data (default: none)
-      --playout heuristic|random     Playout policy for --mode data (default: heuristic)
+      --playout P                    Who plays and labels the deals for --mode data: heuristic (default), random, or
+                                     net:FILE: a trained net, looking ahead through --worlds simulated hands a card
       --chunks C                     Parallel chunk count, 0 = 64 (default: 0)
       --policy random|heuristic      Player policy (default: heuristic)
       --deal-mode indexed|fast       U128 indexed unrank or Fisher-Yates (default: indexed)
@@ -238,8 +239,11 @@ priv fn parse_args(args: Vec<str>) -> CliOpts fails { CliError } {
                 opts.playout = .Heuristic
             } else if val == "random" {
                 opts.playout = .Random
+            } else if val.starts_with("net:") && val.len() > 4 {
+                opts.net_files.push(val[4..val.len()].clone())
+                opts.playout = .Net { id: opts.net_files.len() - 1 }
             } else {
-                fail CliError { msg: "invalid --playout '$val' (expected heuristic or random)" }
+                fail CliError { msg: "invalid --playout '$val' (expected heuristic, random, or net:FILE)" }
             }
         } else if a == "--chunks" {
             opts.chunks = std.num.parse_u64(val) catch {
@@ -312,6 +316,28 @@ priv fn format_hand(set: cards.core.CardSet) -> str {
     out.to_str() ?? ""
 }
 
+/// Reads the nets, or says which can't be used.
+priv fn load_nets(net_files: [str]) -> Option<Vec<cards.net.Net>> needs { std.sys.Fs, std.sys.Stdio } {
+    let nets: Vec<cards.net.Net> = []
+    for path in net_files {
+        let file = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind, .. } => {
+                let why = kind.message()
+                std.sys.Stdio.eprintln("cards: can't read $path: $why")
+                return .None
+            }
+        }
+        let net = cards.net.Net.load(file) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("cards: $path isn't a net this can play (plain or window12x2, five outputs a card)")
+                return .None
+            }
+        }
+        nets.push(net)
+    }
+    .Some(nets)
+}
+
 priv fn run_contest(
     contest: ContestKind,
     candidate: cards.contest.Player,
@@ -320,23 +346,7 @@ priv fn run_contest(
     deals: u64,
     seed: u64,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let nets: Vec<cards.net.Net> = []
-    for path in net_files {
-        let file = std.sys.Fs.read(path) catch {
-            std.sys.IoError { kind, .. } => {
-                let why = kind.message()
-                std.sys.Stdio.eprintln("cards: can't read $path: $why")
-                return 1
-            }
-        }
-        let net = cards.net.Net.load(file) catch {
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("cards: $path isn't a net this can play (plain or window12x2, five outputs a card)")
-                return 1
-            }
-        }
-        nets.push(net)
-    }
+    let nets = load_nets(net_files) ?? return 1
     let rules = cards.hearts.HeartsRules.standard()
     let cfg = cards.contest.ContestConfig { deals, seed }
     let cand_name = format_player(candidate, net_files)
@@ -386,12 +396,14 @@ priv fn run_contest(
 
 priv fn run_data(
     cfg: cards.data.DataConfig,
+    net_files: [str],
     prefix: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let facts_path = "${prefix}.facts.safetensors"
     let input_path = "${prefix}.input.safetensors"
+    let nets = load_nets(net_files) ?? return 1
     let t0 = std.perf.now_ns()
-    let rows = cards.data.write_data(cfg, facts_path, input_path) catch {
+    let rows = cards.data.write_data(cfg, nets, facts_path, input_path) catch {
         cards.data.BadConfig { msg } => {
             std.sys.Stdio.eprintln("cards: $msg")
             return 2
@@ -450,7 +462,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
 
     if opts.mode == .Data {
         if opts.out_prefix is .Some(prefix) {
-            return run_data(data_config(opts), prefix)?
+            return run_data(data_config(opts), opts.net_files, prefix)?
         }
         std.sys.Stdio.eprintln("cards: missing --out for --mode data")
         return 2
