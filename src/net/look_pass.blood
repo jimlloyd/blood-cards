@@ -1,0 +1,82 @@
+namespace cards.net
+
+/// Every way to choose three cards of `hand`: 286 ways from thirteen cards.
+priv fn all_passes(hand: cards.core.CardSet) -> Vec<cards.core.CardSet> {
+    let out: Vec<cards.core.CardSet> = Vec.with_capacity(286)
+    let firsts = hand
+    while firsts.pop_lowest() is .Some(a) {
+        let seconds = firsts
+        while seconds.pop_lowest() is .Some(b) {
+            let thirds = seconds
+            while thirds.pop_lowest() is .Some(c) {
+                out.push(cards.core.CardSet.singleton(a).with_card(b).with_card(c))
+            }
+        }
+    }
+    out
+}
+
+/// A pass still in the running, and the sum of its edges over the worlds it has met.
+@derive(Copy)
+priv struct Tried {
+    pass: cards.core.CardSet
+    sum: f64 = 0.0
+}
+
+/// The best of `passes`, which mustn't be empty, as `Net.look_pass` finds it.
+priv fn best_pass(
+    net: Net,
+    view: cards.hearts.PassView,
+    others: fn(cards.core.CardSet) -> cards.core.CardSet,
+    passes: [cards.core.CardSet],
+    worlds: u64,
+    mut rng: cards.rng.Xoshiro256,
+) -> cards.core.CardSet {
+    let left: Vec<Tried> = Vec.with_capacity(passes.len())
+    for pass in passes { left.push(Tried { pass }) }
+    let me = view.seat
+    let unseen = view.hand.complement()
+    let space = cards.deal.UndeterminedSpace.build(unseen, [cards.core.CardSet.empty(); 3], [13; 3], [unseen; 3])
+    let count = worlds
+    while left.len() > 1 {
+        for _ in 0..count {
+            let (theirs, _) = space.sample(mut rng)
+            let hands: [cards.core.CardSet; 4] = [view.hand; 4]
+            hands[me.next().index()] = theirs[0]
+            hands[me.partner().index()] = theirs[1]
+            hands[me.prev().index()] = theirs[2]
+            let start = cards.hearts.HeartsState.from_deal(cards.deal.Deal4 { hands }, view.pass_dir, view.rules)
+            let all: [cards.core.CardSet; 4] = [others(hands[0]), others(hands[1]), others(hands[2]), others(hands[3])]
+            for t in mut left {
+                all[me.index()] = t.pass
+                let game = start.clone()
+                game.apply_passes_legal(all)
+                t.sum += play_on(net, mut game, me).edge()
+            }
+        }
+        left.sort_by { (a: Tried, b: Tried) -> std.Ordering =>
+            if a.sum > b.sum { .Less } else if a.sum < b.sum { .Greater } else { a.pass.cmp(b.pass) }
+        }
+        left.truncate(left.len() / 2)
+        count *= 2
+    }
+    left[0].pass
+}
+
+/// The three cards to pass from `view.hand`, chosen by looking ahead with the net.
+///
+/// Every pass is tried in the same `worlds` worlds: the unseen cards dealt at random, the other three passing by `others`,
+/// and the net playing on to my first choice (see `play_on`). The half with the better average edge, rounded down, goes on
+/// to twice as many new worlds, and so on until one pass is left. An average is over all the worlds a pass has met, and on
+/// a tie the lower set of cards goes first.
+///
+/// For the standard rules, which the net learned.
+pub fn Net.look_pass(
+    net: Net,
+    view: cards.hearts.PassView,
+    others: fn(cards.core.CardSet) -> cards.core.CardSet,
+    worlds: u64,
+    mut rng: cards.rng.Xoshiro256,
+) -> cards.core.CardSet requires worlds > 0 {
+    best_pass(net, view, others, all_passes(view.hand), worlds, mut rng)
+}

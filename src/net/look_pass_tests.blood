@@ -1,0 +1,151 @@
+namespace cards.net
+
+const WAYS: [cards.hearts.PassDirection; 3] = [.Left, .Right, .Across]
+
+priv fn pass_view(k: u64, dir: cards.hearts.PassDirection) -> cards.hearts.PassView {
+    let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_stream(61, k))
+    let seat = cards.core.ALL_SEATS[k % 4]
+    cards.hearts.PassView { seat, hand: deal.hands[0], pass_dir: dir, rules: cards.hearts.HeartsRules.standard() }
+}
+
+/// `n` of the passes from `hand`, spread over all of them.
+priv fn some_passes(hand: cards.core.CardSet, n: u64) -> Vec<cards.core.CardSet> {
+    let all = all_passes(hand)
+    let out: Vec<cards.core.CardSet> = []
+    for i in 0..n { out.push(all[i * 285 / (n - 1)]) }
+    out
+}
+
+/// The edge of `pass` in the world where the three seats after mine hold `theirs`, with the cards moved by hand.
+priv fn edge_in(net: Net, view: cards.hearts.PassView, others: fn(cards.core.CardSet) -> cards.core.CardSet, theirs: [cards.core.CardSet; 3], pass: cards.core.CardSet) -> f64 {
+    let held: [cards.core.CardSet; 4] = [view.hand, theirs[0], theirs[1], theirs[2]]
+    let out: [cards.core.CardSet; 4] = [pass, others(theirs[0]), others(theirs[1]), others(theirs[2])]
+    let to: u64 = match view.pass_dir {
+        .Left => 1
+        .Across => 2
+        .Right => 3
+        .Hold => 0
+    }
+    let me = view.seat.index()
+    let hands: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
+    let passed: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
+    for i in 0..4u64 {
+        hands[(me + i) % 4] = held[i].difference(out[i]).union(out[(i + 4 - to) % 4])
+        passed[(me + i) % 4] = out[i]
+    }
+    let game = cards.hearts.HeartsState.single_hand(cards.deal.Deal4 { hands }, view.rules)
+    game.pass_dir = view.pass_dir
+    game.passed_out = passed
+    while game.phase == .Playing {
+        let legal = game.legal_moves()
+        let now = game.observation(game.current_seat())
+        if now.seat == view.seat && legal.len() >= 2 {
+            let all = net.outcomes(cards.data.net_input(now, legal), legal)
+            return settled(all[best_row(all, legal.len().to_u64())], game, view.seat).edge()
+        }
+        game.apply_play_legal(net.choose(now, legal))
+    }
+    true_edge(game, me)
+}
+
+/// The pass with the best average when every one of `passes` meets every world, or nothing if it is ever outside the best
+/// `left / 2` of them at the end of a round, when dropping could matter.
+priv fn slow_best(net: Net, view: cards.hearts.PassView, others: fn(cards.core.CardSet) -> cards.core.CardSet, passes: [cards.core.CardSet], worlds: u64, mut rng: cards.rng.Xoshiro256) -> Option<cards.core.CardSet> {
+    let unseen = view.hand.complement()
+    let space = cards.deal.UndeterminedSpace.build(unseen, [cards.core.CardSet.empty(); 3], [13; 3], [unseen; 3])
+    let sums: Vec<f64> = Vec.filled(passes.len(), 0.0)
+    let rounds: Vec<Vec<f64>> = []
+    let (left, count) = (passes.len(), worlds)
+    while left > 1 {
+        for _ in 0..count {
+            let (theirs, _) = space.sample(mut rng)
+            for i in 0..passes.len() { sums[i] += edge_in(net, view, others, theirs, passes[i]) }
+        }
+        rounds.push(sums.clone())
+        left /= 2
+        count *= 2
+    }
+    let best: u64 = 0
+    for i in 1..passes.len() { if sums[i] > sums[best] { best = i } }
+    left = passes.len()
+    for round in rounds {
+        left /= 2
+        let ahead: u64 = 0
+        for i in 0..passes.len() { if i != best && round[i] > round[best] - 1e-6 { ahead += 1 } }
+        if ahead >= left { return .None }
+    }
+    .Some(passes[best])
+}
+
+test "look pass: the 286 passes are all different, and three cards of the hand" {
+    for k in 0..20u64 {
+        let hand = pass_view(k, .Left).hand
+        let seen: Set<u64> = Set.new()
+        for pass in all_passes(hand) {
+            assert pass.len() == 3 && pass.is_subset_of(hand)
+            assert seen.insert(pass.bits())
+        }
+        assert seen.len() == 286
+    }
+}
+
+test "look pass: the best average wins, as when every pass meets every world, whichever way the cards go" {
+    for net in [test_net(plain())?, test_net(window())?] {
+        for dir in WAYS {
+            let (sure, late) = (0u64, 0u64)
+            for k in 0..24u64 {
+                let view = pass_view(k, dir)
+                let n = 5 + k % 6
+                let passes = some_passes(view.hand, n)
+                let want = slow_best(net, view, cards.hearts.highest_pass, passes, 1 + k % 3, mut cards.rng.Xoshiro256.from_seed(k))
+                let got = best_pass(net, view, cards.hearts.highest_pass, passes, 1 + k % 3, mut cards.rng.Xoshiro256.from_seed(k))
+                if want is .Some(pass) {
+                    assert got == pass
+                    sure += 1
+                    if pass != passes[0] { late += 1 }
+                }
+            }
+            assert sure > 8 && late > 4
+        }
+    }
+}
+
+test "look pass: the other three pass by the rule it is given" {
+    let net = test_net(window())?
+    let (sure, apart) = (0u64, 0u64)
+    for k in 0..40u64 {
+        let view = pass_view(k, WAYS[k % 3])
+        let passes = some_passes(view.hand, 8)
+        let high = best_pass(net, view, cards.hearts.highest_pass, passes, 1, mut cards.rng.Xoshiro256.from_seed(k))
+        let low = best_pass(net, view, cards.hearts.heuristic_pass, passes, 1, mut cards.rng.Xoshiro256.from_seed(k))
+        if slow_best(net, view, cards.hearts.heuristic_pass, passes, 1, mut cards.rng.Xoshiro256.from_seed(k)) is .Some(pass) {
+            assert low == pass
+            sure += 1
+            if low != high { apart += 1 }
+        }
+    }
+    assert sure > 10 && apart > 2
+}
+
+test "look pass: it looks at all 286, and the same inputs give the same pass" {
+    let net = test_net(window())?
+    let view = pass_view(3, .Across)
+    let pass = net.look_pass(view, cards.hearts.highest_pass, 1, mut cards.rng.Xoshiro256.from_seed(5))
+    assert pass == net.look_pass(view, cards.hearts.highest_pass, 1, mut cards.rng.Xoshiro256.from_seed(5))
+    assert pass == best_pass(net, view, cards.hearts.highest_pass, all_passes(view.hand), 1, mut cards.rng.Xoshiro256.from_seed(5))
+}
+
+test "look pass: of passes that are level, the lowest set of cards goes, in whatever order they come" {
+    // With every weight at 0, all cards are level, and so are all passes.
+    let level = test_net(plain())?
+    for i in 0..level.last.len() { level.last[i] = 0.0f32 }
+    for i in 0..level.last_bias.len() { level.last_bias[i] = 0.0f32 }
+    let view = pass_view(1, .Left)
+    let passes = some_passes(view.hand, 9)
+    let turned: Vec<cards.core.CardSet> = []
+    for i in 0..9u64 { turned.push(passes[8 - i]) }
+    for order in [passes, turned] {
+        let got = best_pass(level, view, cards.hearts.highest_pass, order, 1, mut cards.rng.Xoshiro256.from_seed(2))
+        for pass in order { assert got <= pass }
+    }
+}
