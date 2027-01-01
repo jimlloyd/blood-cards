@@ -1,0 +1,38 @@
+namespace cards.net
+
+test "look: settled never changes the truth about how a hand ends" {
+    let rng = cards.rng.Xoshiro256.from_seed(77)
+    let (states, mine, others) = (0u64, 0u64, 0u64)
+    for hand in 0..40000u64 {
+        let st = cards.hearts.HeartsState.single_hand(cards.deal.Deal4.random_fast(mut rng), cards.hearts.HeartsRules.standard())
+        let path: Vec<cards.hearts.HeartsState> = []
+        while st.phase == .Playing {
+            path.push(st.clone())
+            let legal = st.legal_moves()
+            let k = rng.next_u64() % legal.len().to_u64()
+            // One seat in most hands grabs, the rest play low, so that moons are common.
+            let card = if hand % 4 == 3 { legal.nth_card(k.to_u8()) } else if st.current_seat().index() == hand % 4 { legal.highest() } else { legal.lowest() }
+            st.apply_play_legal(card ?? cards.core.TWO_OF_CLUBS)
+        }
+        path.push(st.clone())
+        for seat in [cards.core.Seat.North, cards.core.Seat.East, cards.core.Seat.South, cards.core.Seat.West] {
+            let m = seat.index()
+            let truth = Outcome { trick: 0.6 }
+            truth.hearts = st.taken_by[m].suit_len(.Hearts).to_f64()
+            if st.taken_by[m].contains(cards.core.QUEEN_OF_SPADES) { truth.queen = 1.0 }
+            for s in 0..4u64 {
+                if st.taken_by[s].suit_len(.Hearts) == 13 && st.taken_by[s].contains(cards.core.QUEEN_OF_SPADES) {
+                    if s == m { truth.my_moon = 1.0; mine += 1 } else { truth.other_moon = 1.0; others += 1 }
+                }
+            }
+            for g in path {
+                assert same(settled(truth, g, seat), truth)
+                states += 1
+            }
+            // At the end nothing of a wrong guess is left.
+            let wrong = Outcome { hearts: 5.5, queen: 0.5, trick: 0.6, my_moon: 0.3, other_moon: 0.4 }
+            assert same(settled(wrong, st, seat), truth)
+        }
+    }
+    assert states > 1000000 && mine > 20 && others == 3 * mine
+}
