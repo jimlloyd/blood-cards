@@ -165,6 +165,27 @@ def test_the_trick_i_finish_counts():
         assert cases and any(f": {why} " in s for s in said)
 
 
+def test_my_own_card_counts_in_the_trick_i_finish():
+    """Each row here is right but for leaving out the heart or the queen I play, whoever takes it."""
+    seen = set()
+    for rows, me, hand, legal, plays, taken, lead, trick in filter(last, PLAIN):
+        table = sum(c.suit(k) == c.HEARTS for k in trick)
+        others = sum(c.suit(k) == c.HEARTS for s in range(4) if s != me for k in taken[s])
+        mine = sum(c.suit(k) == c.HEARTS for k in taken[me])
+        for i, k in enumerate(legal):
+            if not c.points(k):
+                continue
+            wins, (h, q, *rest) = c.best(trick + [k]) == k, rows[i]
+            if k == c.QUEEN:
+                why, row = "queen", [h, 1 - wins, *rest]
+            else:
+                why, row = "hearts", [mine + table if wins else 13 - others - table, q, *rest]
+            said = refusals([(rows[:i] + [row] + rows[i + 1:], me, hand, legal, plays, taken, lead, trick)])
+            assert len(said) == 1 and f": {why} " in said[0]
+            seen.add((why, wins))
+    assert len(seen) == 4
+
+
 def test_refuses_numbers_past_the_legal_cards():
     rows, *rest = next(case for case in PLAIN if len(case[3]) < 13)
     with pytest.raises(SystemExit, match="past the legal cards"):

@@ -109,6 +109,9 @@ MUTANTS = [
     ("watch", "watch_labels.py", "            done.add(name)\n", "            done.add(len(done))\n", "finishing_order"),
     ("watch", "watch_labels.py", " and f.removesuffix(FACTS) + INPUT in files", "", "until_it_is_whole"),
     ("watch", "watch_labels.py", "continue    # not finished yet", "numbers = None", "until_it_is_whole"),
+    ("watch", "watch_labels.py", "except (ValueError, KeyError) as e:", "except ValueError as e:", "no_labels"),
+    ("watch", "watch_labels.py", "except (SafetensorError, OSError):", "except (SafetensorError, OSError, KeyError):", "no_labels"),
+    ("watch", "watch_labels.py", "os.path.abspath(a.folder)", "a.folder", "new_run"),
     ("watch", "watch_labels.py", "if len(done) == a.parts:", "if False:", "asked_for"),
     ("watch", "watch_labels.py", "        run.finish()", "        pass", "asked_for"),
 ]

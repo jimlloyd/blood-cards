@@ -58,10 +58,11 @@ def watch(a, run, wait):
                 continue
             try:
                 numbers = summary(load(f"{a.folder}/{name}"))
-            except (SafetensorError, OSError, KeyError):
+            except (SafetensorError, OSError):
                 continue    # not finished yet
-            except ValueError as e:
-                print(f"{name}: refused, {e}", flush=True)
+            except (ValueError, KeyError) as e:
+                why = f"it has no {e}" if isinstance(e, KeyError) else e
+                print(f"{name}: refused, {why}", flush=True)
                 numbers = None
             done.add(name)
             now = written(a.folder, name)

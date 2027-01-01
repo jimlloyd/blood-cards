@@ -128,6 +128,13 @@ def test_a_refused_part_is_said_once_and_not_logged(tmp_path, capsys, wandb):
     assert [n["part"] for _, n in wandb.logged] == ["val", "train0"]
 
 
+def test_a_whole_part_with_no_labels_is_refused(tmp_path, capsys):
+    part(tmp_path, "val", 1000, 1000, chances=None)
+    part(tmp_path, "test", 1050, 1050)
+    lines = watched(capsys, tmp_path, "--parts", "2", wait=never)
+    assert lines == ["val: refused, it has no 'counts'", f"test: {SAID}, seconds 50"]
+
+
 def test_it_changes_nothing_in_the_folder(tmp_path, capsys, wandb):
     part(tmp_path, "val", 1000, 1000)
     part(tmp_path, "test", 1100, 1100)
@@ -142,12 +149,13 @@ def test_it_changes_nothing_in_the_folder(tmp_path, capsys, wandb):
 
 
 def test_wandb_gets_a_new_run_and_no_details_of_the_machine(tmp_path, wandb):
+    folder = str(tmp_path) + "/"
     for _ in range(2):
-        watch_labels.main([str(tmp_path / ""), "--every", "5"], waits())
+        watch_labels.main([folder, "--every", "5"], waits())
     assert len(wandb.asked) == 2 and wandb.finished == 2
     for asked in wandb.asked:
         assert asked["id"] is None and asked["name"] == "labels " + tmp_path.name
-        assert asked["config"] == {"folder": str(tmp_path), "every": 5, "parts": None}
+        assert asked["config"] == {"folder": folder, "every": 5, "parts": None}
         assert asked["settings"] == {"console": "off", "disable_git": True, "disable_code": True, "x_disable_meta": True,
                                      "x_save_requirements": False}
 
