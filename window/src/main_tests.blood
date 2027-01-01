@@ -1,53 +1,158 @@
 namespace cardwindow
 
+priv fn hand_id(at: u64) -> ui.Id { ui.key("felt").child("hand").index(at).child("card") }
+priv fn trick_id(seat: Seat) -> ui.Id {
+    let place = match seat { .South => "south", .West => "west", .North => "north", .East => "east" }
+    ui.key("felt").child("middle").child("trick").child(place).child("card")
+}
+priv fn back_id(seat: Seat, at: u64) -> ui.Id {
+    let felt = ui.key("felt")
+    let pile = match seat {
+        .North => felt.child("north")
+        .West => felt.child("middle").child("west")
+        .East => felt.child("middle").child("east")
+        .South => return ui.Id.none()
+    }
+    pile.index(at).child("back")
+}
+priv fn again_id() -> ui.Id { ui.key("felt").child("bar").child("again") }
+
 /// `on` in the shape `Scene.input_with` takes.
 priv fn on_back(mut s: Table, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     on(mut s, move msg, mut cmds)
     move cmds
 }
 
-/// Presses and lets go of the left button at a point of the window.
+priv fn open(s: Table) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(1024, WINDOW_W, WINDOW_H)
+    w.prefer(.Instant)
+    show(mut w, s)
+    move w
+}
+
+priv fn show(mut w: ui.Scene<Msg>, s: Table) {
+    let shell = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+}
+
+/// Presses and lets go of the left button at a point of the window, and draws again.
 priv fn click(mut w: ui.Scene<Msg>, mut s: Table, x: f32, y: f32) {
     w.input_with(mut s, .Down { x, y }, draw, on_back)
     w.input_with(mut s, .Up { x, y }, draw, on_back)
+    show(mut w, s)
 }
 
-/// Opens the window, clicks at a point measured from the card's top left corner, and says if that played it.
-priv fn plays(x: f32, y: f32) -> bool {
+priv fn rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else { assert false; return ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    r
+}
+
+priv fn inside(r: ui.Rect) -> bool {
+    r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= WINDOW_W && r.y + r.h <= WINDOW_H
+}
+
+priv fn apart(a: ui.Rect, b: ui.Rect) -> bool {
+    a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+}
+
+priv fn middle(r: ui.Rect) -> f32 { r.x + r.w / 2.0 }
+
+priv fn near(a: f32, b: f32) -> bool { a - b < 2.0 && b - a < 2.0 }
+
+test "table: the whole hand is in the window, in order, and every card shows its corner" {
+    let w = open(Table {})
+    for i in 0u64..13 {
+        let r = rect(w, hand_id(i))
+        assert inside(r)
+        assert r.h > r.w
+        if i > 0 { assert r.x - rect(w, hand_id(i - 1)).x >= 36.0 }
+    }
+}
+
+test "table: each of the other three holds twelve cards, and nothing lies on the trick" {
+    let w = open(Table { played: .Some(HAND[1]) })
+    let seats: [Seat; 4] = [.South, .West, .North, .East]
+    for seat in seats {
+        let t = rect(w, trick_id(seat))
+        assert inside(t)
+        for i in 0u64..13 { if i != 1 { assert apart(t, rect(w, hand_id(i))) } }
+        for other in seats {
+            if other == .South { continue }
+            for i in 0..BACKS {
+                let b = rect(w, back_id(other, i))
+                assert inside(b)
+                assert apart(t, b)
+            }
+            assert w.rect_of(back_id(other, BACKS)) is .None
+        }
+    }
+    assert BACKS == 12
+    for seat in [Seat.South, .North] { assert near(middle(rect(w, trick_id(seat))), WINDOW_W / 2.0) }
+    assert near(middle(rect(w, trick_id(.West))) + middle(rect(w, trick_id(.East))), WINDOW_W)
+    assert rect(w, trick_id(.West)).x < rect(w, trick_id(.North)).x
+    assert rect(w, trick_id(.North)).x < rect(w, trick_id(.East)).x
+    assert rect(w, trick_id(.North)).y < rect(w, trick_id(.South)).y
+}
+
+test "table: a click on any part of a card that shows plays it if it's legal, and never the card under it" {
+    for i in 0u64..13 {
+        for at in [0.1f32, 0.5, 0.9] {
+            let s = Table {}
+            let w = open(s)
+            let r = rect(w, hand_id(i))
+            let shows = if i < 12 { rect(w, hand_id(i + 1)).x - r.x } else { r.w }
+            click(mut w, mut s, r.x + shows * at, r.y + r.h * at)
+            if HAND[i].suit == .Clubs {
+                assert s.played == .Some(HAND[i])
+                assert w.rect_of(hand_id(i)) is .None
+                assert w.rect_of(trick_id(.South)) is .Some(_)
+            } else {
+                assert s.played is .None
+                assert w.rect_of(hand_id(i)) is .Some(_)
+                assert w.rect_of(trick_id(.South)) is .None
+            }
+        }
+    }
+}
+
+test "table: only one card can be played, and Start again puts it back" {
     let s = Table {}
-    let w = ui.Scene.open<Msg>(64, 480.0, 480.0)
-    w.prefer(.Instant)
-    let shell = ui.Window.headless(.Dark)
-    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-    let .Some(r) = w.rect_of(ui.key("felt").child("hand")) else { assert false; return false }
-    assert r.w == CARD_W && r.h == CARD_H
-    click(mut w, mut s, r.x + x, r.y + y)
-    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-    assert (w.rect_of(ui.key("felt").child("hand")) is .None) == s.played
-    assert (w.rect_of(ui.key("felt").child("table")) is .Some(_)) == s.played
-    s.played
+    let w = open(s)
+    assert w.rect_of(again_id()) is .None
+    let first = rect(w, hand_id(0))
+    click(mut w, mut s, first.x + 10.0, first.y + 20.0)
+    assert s.played == .Some(HAND[0])
+    let next = rect(w, hand_id(1))
+    click(mut w, mut s, next.x + 10.0, next.y + 20.0)
+    assert s.played == .Some(HAND[0])
+    let b = rect(w, again_id())
+    assert inside(b)
+    click(mut w, mut s, b.x + b.w / 2.0, b.y + b.h / 2.0)
+    assert s.played is .None
+    assert w.rect_of(hand_id(0)) is .Some(_)
 }
 
-test "window: a click anywhere on the card plays it, and a click beside it doesn't" {
-    assert !plays(-20.0, CARD_H / 2.0)
-    assert !plays(CARD_W + 20.0, CARD_H / 2.0)
-    // On the writing in two corners and on the big suit, where a click must still reach the card.
-    assert plays(14.0, 16.0)
-    assert plays(CARD_W / 2.0, CARD_H / 2.0)
-    assert plays(CARD_W - 14.0, CARD_H - 16.0)
+test "table: the hand is the one the task names" {
+    let clubs: [u8; 3] = [4, 8, 12]
+    let diamonds: [u8; 4] = [3, 10, 13, 14]
+    let spades: [u8; 3] = [5, 12, 14]
+    let hearts: [u8; 3] = [2, 7, 11]
+    for i in 0u64..3 { assert HAND[i] == Card { suit: .Clubs, rank: clubs[i] } }
+    for i in 0u64..4 { assert HAND[3 + i] == Card { suit: .Diamonds, rank: diamonds[i] } }
+    for i in 0u64..3 { assert HAND[7 + i] == Card { suit: .Spades, rank: spades[i] } }
+    for i in 0u64..3 { assert HAND[10 + i] == Card { suit: .Hearts, rank: hearts[i] } }
 }
 
-test "window: the big suit is in the middle of the card" {
-    let s = Table {}
-    let w = ui.Scene.open<Msg>(64, 480.0, 480.0)
-    w.prefer(.Instant)
-    let shell = ui.Window.headless(.Dark)
-    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-    let hand = ui.key("felt").child("hand")
-    let .Some(r) = w.rect_of(hand) else { assert false; return }
-    let .Some(p) = w.rect_of(hand.child("middle").child("pip")) else { assert false; return }
-    let off = p.x + p.w / 2.0 - (r.x + r.w / 2.0)
-    assert off > -1.0 && off < 1.0
-    let down = p.y + p.h / 2.0 - (r.y + r.h / 2.0)
-    assert down > -1.0 && down < 1.0
+test "table: the other cards stay where they were when one is played" {
+    let before = open(Table {})
+    let after = open(Table { played: .Some(HAND[1]) })
+    let rest: [u64; 12] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    for i in rest { assert near(rect(before, hand_id(i)).x, rect(after, hand_id(i)).x) }
+}
+
+test "table: the piles are even about the centre line" {
+    let w = open(Table {})
+    assert near(middle(rect(w, back_id(.North, 0))) + middle(rect(w, back_id(.North, BACKS - 1))), WINDOW_W)
+    assert near(middle(rect(w, hand_id(0))) + middle(rect(w, hand_id(12))), WINDOW_W)
+    assert near(middle(rect(w, back_id(.West, 0))) + middle(rect(w, back_id(.East, 0))), WINDOW_W)
 }
