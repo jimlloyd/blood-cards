@@ -1,0 +1,19 @@
+[project]
+name = "blood-cards-trainer"
+version = "0.1.0"
+description = "Trains the Hearts nets on files from `--mode data`"
+requires-python = ">=3.10"
+dependencies = ["torch", "safetensors", "numpy"]
+
+[project.optional-dependencies]
+wandb = ["wandb"]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".."]
