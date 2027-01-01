@@ -90,6 +90,13 @@ MUTANTS = [
     (14, "train.py", "if v[\"gives_up\"] < best:", "if v[\"gives_up\"] <= best:", "not_the_last"),
     (14, "train.py", "t.detach().clone()", "t.detach()", "not_the_last"),
     (14, "train.py", "    net.load_state_dict(kept)\n", "", "not_the_last"),
+    (15, "data.py", "x[:k].clone()", "x[-k:].clone()", "its_own_row"),
+    (15, "train.py", "last = measure(net, test, a.device)", "last = measure(net, val, a.device)", "on_the_test_deals"),
+    (15, "train.py", "said, e = answers(net, b.float() / 255, l)", "said, e = answers(net, b.float() / 128, l)", "every_row"),
+    (15, "train.py", "for i in range(0, len(x), rows):", "for i in range(0, min(rows, len(x)), rows):", "every_row"),
+    (15, "train.py", "torch.manual_seed(a.seed)", "torch.manual_seed(1)", "seed_decides"),
+    (15, "nets.py", "nn.Linear(width, width), nn.ReLU(),", "nn.Linear(width, width), nn.Tanh(),", "without_torch"),
+    (15, "nets.py", "h = torch.relu(self.dense(", "h = torch.tanh(self.dense(", "without_torch"),
     ("wandb", "train.py", "disable_git=True", "disable_git=False", "wandb"),
     ("defaults", "train.py", "default=3e-3", "default=1e-3", "defaults"),
 ]
@@ -132,7 +139,7 @@ with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
     for (point, name, old, new, pick), what in zip(MUTANTS, pool.map(try_one, MUTANTS)):
         said.append(what)
         print(f"{what:9} {point}: {name}: {old.strip()!r} -> {new.strip()!r} [{pick}]", flush=True)
-missing = set(range(1, 15)) - {m[0] for m in MUTANTS}
+missing = set(range(1, 16)) - {m[0] for m in MUTANTS}
 caught = said.count("caught")
 print(f"{caught} of {len(said)} caught" + (f", no mutant for {sorted(missing)}" if missing else ""))
 sys.exit(caught != len(said) or bool(missing))

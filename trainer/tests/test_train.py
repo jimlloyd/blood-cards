@@ -1,5 +1,6 @@
 """The loss, the scores, and whole runs on toy data."""
 import ast
+import json
 import math
 import re
 import sys
@@ -142,6 +143,44 @@ def test_measure_by_hand(tmp_path):
     got = train.measure(Says(out), (torch.zeros(2, 525, dtype=torch.uint8), legal, torch.zeros(2, 13, 5), edge, None), "cpu")
     assert got["gives_up"] == 2
     assert got["rmse"] == pytest.approx(math.sqrt(8 ** 2 / 4), abs=1e-4)
+
+
+def test_measure_reads_every_row_as_training_does():
+    """More rows than go in at once. Only the last 1,000 give anything up, and their inputs are 255, which is 1."""
+    rows, seen = 9192, []
+    x = torch.zeros(rows, 525, dtype=torch.uint8)
+    x[-1000:] = 255
+
+    class Hears(torch.nn.Module):
+        def forward(self, x):
+            seen.append(x)
+            return torch.zeros(len(x), 52, 5)
+
+    legal = torch.tensor([legal_row(5, 9)], dtype=torch.uint8).repeat(rows, 1)
+    edge = torch.zeros(rows, 13)
+    edge[-1000:, 1] = 9.192
+    got = train.measure(Hears(), (x, legal, torch.zeros(rows, 13, 5), edge, None), "cpu")
+    assert len(seen) == 2 and torch.equal(torch.cat(seen), x.float() / 255)
+    assert got["gives_up"] == 1
+
+
+def test_the_test_score_is_the_saved_net_on_the_test_deals(folder, tmp_path, capsys):
+    out = str(tmp_path / "net.safetensors")
+    train.main([folder, out, *SMALL, "--steps", "24"])
+    printed = json.loads(re.search(r"TEST (.*)", capsys.readouterr().out)[1])
+    net = NETS["plain"](32)
+    net.load_state_dict(load_file(out))
+    val, test = (train.measure(net, data.load(f"{folder}/{part}"), "cpu") for part in ("val", "test"))
+    assert {k: printed[k] for k in test} == test != val
+    assert printed["val"] == val["gives_up"]
+
+
+@pytest.mark.parametrize("net", NETS)
+def test_the_seed_decides_the_net(folder, tmp_path, net):
+    files = [str(tmp_path / f"{k}.safetensors") for k in range(3)]
+    for out, seed in zip(files, ("1", "1", "2")):
+        train.main([folder, out, "--net", net, *SMALL, "--steps", "4", "--seed", seed])
+    assert bytes_of(files[0]) == bytes_of(files[1]) != bytes_of(files[2])
 
 
 @pytest.mark.parametrize("net", NETS)

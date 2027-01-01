@@ -156,6 +156,18 @@ def test_deals_is_a_ceiling(tmp_path):
     assert len(x) == len(legal) == len(y) == len(edge) == 18
 
 
+def test_deals_keeps_each_input_with_its_own_row(tmp_path):
+    """Every row is different, in its input and in its answers."""
+    rows = np.arange(30)
+    x = np.repeat(rows[:, None], 525, 1)
+    chances = [row([k / 10, 0, 0, 0, 0], width=5, dtype=np.float32) for k in rows]
+    write(tmp_path, "train0", [legal_row(k) for k in rows], rows // 3, x, chances=chances)
+    x, legal, y, _, deal = data.load_train(str(tmp_path), 6)
+    assert x[:, 0].tolist() == x[:, 524].tolist() == legal[:, 0].tolist() == list(range(18))
+    near(y[:, 0, 0], np.arange(18) / 130)
+    assert deal.tolist() == np.repeat(range(6), 3).tolist()
+
+
 def test_deals_does_not_cut_validation_or_test(tmp_path):
     numbered(tmp_path, "train0", range(5), 1, 10)
     numbered(tmp_path, "val", range(800, 803), 1, 12)
