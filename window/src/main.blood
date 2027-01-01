@@ -1,0 +1,47 @@
+namespace cardwindow
+
+/// What the player did.
+@derive(Copy, Eq) pub enum Msg { Play }
+
+/// The queen of spades is in the hand until she is clicked, and then on the table.
+@derive(Copy, Eq) pub struct Table { played: bool = false }
+
+const CARD_W: f32 = 120.0
+const CARD_H: f32 = 168.0
+
+/// One card, face up: its rank and suit in two corners, and its suit in the middle.
+fn card(mut v: ui.View<Msg>, key: str, rank: str, suit: str, ink: ui.Color, click: Option<Msg>) {
+    let face = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xFDFCF8, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0xFFF4D6, 1.0)), border: .Some(ui.Color.from_rgb(0x9A9A9A, 1.0)), border_w: 1.0,
+        radius: 10.0, pad: ui.Insets.all(8.0),
+    })
+    let corner = v.style(ui.Style { color: .Some(ink), font: ui.Font { size_pt: 20.0 } })
+    let pip = v.style(ui.Style { color: .Some(ink), font: ui.Font { size_pt: 56.0, align: .Center } })
+    v.col(key, ui.Box { w: .Fixed { pt: CARD_W }, h: .Fixed { pt: CARD_H }, style: face, justify: .SpaceBetween }) { mut v =>
+        if click is .Some(m) { v.on_click(m) }
+        v.text("top", "$rank$suit", corner)
+        v.text("pip", suit, pip)
+        v.row("foot", ui.Box { justify: .End }) { mut v => v.text("bottom", "$rank$suit", corner) }
+    }
+}
+
+pub fn draw(s: Table, mut v: ui.View<Msg>) {
+    let felt = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1F6B45, 1.0)), pad: ui.Insets.all(24.0) })
+    let note = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)) })
+    let black = ui.Color.from_rgb(0x1A1A1A, 1.0)
+    v.col("felt", ui.Box { h: .Fill, align: .Center, justify: .SpaceBetween, style: felt }) { mut v =>
+        v.text("say", if s.played { "You played the queen of spades." } else { "Click the card to play it." }, note)
+        if s.played {
+            card(mut v, "table", "Q", "♠", black, .None)
+            v.text("empty", "Your hand is empty.", note)
+        } else {
+            card(mut v, "hand", "Q", "♠", black, .Some(.Play))
+        }
+    }
+}
+
+pub fn on(mut s: Table, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg { .Play => s.played = true }
+}
+
+pub fn main() -> u8 { provide { ui.WindowHost } { ui.app.run("One card", 480.0, 480.0, Table {}, draw, on) } }

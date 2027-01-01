@@ -1,0 +1,31 @@
+namespace cardwindow
+
+/// `on` in the shape `Scene.input_with` takes.
+priv fn on_back(mut s: Table, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    move cmds
+}
+
+/// Presses and lets go of the left button at a point of the window.
+priv fn click(mut w: ui.Scene<Msg>, mut s: Table, x: f32, y: f32) {
+    w.input_with(mut s, .Down { x, y }, draw, on_back)
+    w.input_with(mut s, .Up { x, y }, draw, on_back)
+}
+
+test "window: a click on the card plays it, and a click beside it doesn't" {
+    let s = Table {}
+    let w = ui.Scene.open<Msg>(64, 480.0, 480.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(r) = w.rect_of(ui.key("felt").child("hand")) else { assert false; return }
+    assert r.w == CARD_W && r.h == CARD_H
+    click(mut w, mut s, r.x - 20.0, r.y + r.h / 2.0)
+    assert !s.played
+    // On a number in its corner, where a click must still reach the card.
+    click(mut w, mut s, r.x + 14.0, r.y + 16.0)
+    assert s.played
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("felt").child("hand")) is .None
+    assert w.rect_of(ui.key("felt").child("table")) is .Some(_)
+}
