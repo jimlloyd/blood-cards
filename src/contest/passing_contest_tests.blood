@@ -69,3 +69,23 @@ test "passing contest: the same passer on both sides is even, and trading passer
         }
     }
 }
+
+test "passing contest: a contest passes in the direction it was given" {
+    provide { std.tasks.PoolTasks } {
+        let rules = cards.hearts.HeartsRules.standard()
+        for dir in DIRS {
+            let want: i64 = 0
+            for k in 0..30u64 {
+                let (deal, chance_seed) = make_deal(PASS_SEED, k)
+                for seat in 0..4u64 {
+                    let passers: [Passer; 4] = [.Random; 4]
+                    passers[seat] = .Heuristic
+                    let scores = play_passed_hand(deal, [.Heuristic; 4], passers, dir, [], chance_seed, rules)
+                    want += score_sum(scores) - scores[seat].to_i64() * 4
+                }
+            }
+            let cfg = ContestConfig { deals: 30, seed: PASS_SEED, pass_dir: dir, baseline_pass: .Random }
+            assert both_ways(.Heuristic, .Heuristic, [], cfg, rules).alone.sum == want
+        }
+    }
+}
