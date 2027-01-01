@@ -1,0 +1,243 @@
+namespace cards.net
+
+/// One tensor to put in a test file: its name, its shape, and the number its made-up weights come from.
+priv struct Made {
+    name: str
+    shape: Vec<u64>
+    number: u64
+}
+
+/// Weight `i` of tensor `number`. `tools/net_reference.py` has the same formula.
+priv fn made(number: u64, i: u64) -> f32 {
+    let n = ((i * 7919 + number * 104_729 + 17) % 2003).to_i64() - 1001
+    (n.to_f64() / 4004.0).to_f32()
+}
+
+priv fn made_input() -> [u8; 525] {
+    let x: [u8; 525] = [0; 525]
+    for i in 0..525u64 { if i % 3 != 0 { x[i] = ((i * i * 7 + 3 * i) % 256).to_u8() } }
+    x
+}
+
+priv fn product(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for d in shape { n *= d }
+    n
+}
+
+/// A safetensors file of these tensors, its data in the order given.
+priv fn file_of(tensors: [Made], dtype: str) -> Vec<u8> {
+    let head = "{\"__metadata__\":{\"format\":\"pt\"}"
+    let data = std.bytes.Bytes.new()
+    for t in tensors {
+        let from = data.len()
+        for i in 0..product(t.shape) { data.push_u32_le(made(t.number, i).to_bits()) }
+        let dims = ""
+        for d in t.shape {
+            if !dims.is_empty() { dims.push(",") }
+            dims.push("$d")
+        }
+        head.push(",\"${t.name}\":{\"dtype\":\"${dtype}\",\"shape\":[${dims}],\"data_offsets\":[${from},${data.len()}]}")
+    }
+    head.push("}")
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(head.len())
+    out.push_str(head)
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv fn layer(mut to: Vec<Made>, name: str, ins: u64, outs: u64) {
+    let number = to.len()
+    to.push(Made { name: "${name}.weight", shape: [outs, ins], number })
+    to.push(Made { name: "${name}.bias", shape: [outs], number: number + 1 })
+}
+
+priv fn plain() -> Vec<Made> {
+    let t: Vec<Made> = []
+    layer(mut t, "net.0", 525, 8)
+    layer(mut t, "net.2", 8, 8)
+    layer(mut t, "net.4", 8, 260)
+    t
+}
+
+priv fn window() -> Vec<Made> {
+    let t: Vec<Made> = []
+    layer(mut t, "look", 120, 3)
+    layer(mut t, "join", 6, 3)
+    layer(mut t, "dense", 17, 8)
+    layer(mut t, "last", 8, 260)
+    t
+}
+
+priv fn refused(file: [u8]) -> bool {
+    let _ = Net.load(file) catch { std.Malformed { .. } => return true }
+    false
+}
+
+priv fn close(got: f64, want: f64, by: f64) -> bool { got - want < by && want - got < by }
+
+/// PyTorch's answers for the cards 0, 12, 13, 30 and 51: hearts, queen, trick, my moon, another's moon.
+const PLAIN_ANSWERS: [[f64; 5]; 5] = [
+    [-1.16075, 0.475176, 0.506085, 0.456498, 0.506331],
+    [2.53273, 0.468122, 0.499009, 0.495364, 0.517769],
+    [0.93722, 0.456032, 0.486850, 0.448853, 0.505615],
+    [-1.27086, 0.513094, 0.493203, 0.494329, 0.456267],
+    [-0.46837, 0.528498, 0.508634, 0.509760, 0.471618],
+]
+const WINDOW_ANSWERS: [[f64; 5]; 5] = [
+    [-2.87550, 0.529024, 0.547063, 0.569300, 0.547047],
+    [-2.15484, 0.458625, 0.450331, 0.458640, 0.436331],
+    [3.17359, 0.530023, 0.552443, 0.560714, 0.538378],
+    [-2.65515, 0.541752, 0.439660, 0.546165, 0.564058],
+    [-1.84698, 0.557141, 0.455028, 0.437111, 0.455013],
+]
+
+test "net: both kinds give PyTorch's answers, for the legal cards only" {
+    let legal = cards.core.CardSet.empty()
+    for id in [0u8, 12, 13, 30, 51] { legal = legal.union(cards.core.CardSet.singleton(cards.core.Card.from_index_unchecked(id))) }
+    for (tensors, want) in [(plain(), PLAIN_ANSWERS), (window(), WINDOW_ANSWERS)] {
+        let got = Net.load(file_of(tensors, "F32"))?.outcomes(made_input(), legal)
+        for row in 0..5u64 {
+            assert close(got[row].hearts, want[row][0], 0.0001)
+            assert close(got[row].queen, want[row][1], 0.00001)
+            assert close(got[row].trick, want[row][2], 0.00001)
+            assert close(got[row].my_moon, want[row][3], 0.00001)
+            assert close(got[row].other_moon, want[row][4], 0.00001)
+        }
+        for row in 5..13u64 { assert got[row].hearts == 0.0 && got[row].queen == 0.0 && got[row].trick == 0.0 }
+    }
+}
+
+test "net: the order of the tensors in the file doesn't matter" {
+    for tensors in [plain(), window()] {
+        let turned: Vec<Made> = []
+        for i in 0..tensors.len() {
+            let t = tensors[tensors.len() - 1 - i]
+            turned.push(Made { name: t.name.clone(), shape: t.shape.clone(), number: t.number })
+        }
+        let legal = cards.core.CardSet.of_suit(.Hearts)
+        let a = Net.load(file_of(tensors, "F32"))?.outcomes(made_input(), legal)
+        let b = Net.load(file_of(turned, "F32"))?.outcomes(made_input(), legal)
+        for row in 0..13u64 { assert a[row].edge() == b[row].edge() && a[row].trick == b[row].trick }
+    }
+}
+
+test "net: the edge is the others' average points less mine" {
+    // Five hearts and the queen for me, the other eight hearts for them.
+    assert close(Outcome { hearts: 5.0, queen: 1.0 }.edge(), 8.0 / 3.0 - 18.0, 1e-9)
+    assert close(Outcome {}.edge(), 26.0 / 3.0, 1e-9)
+    // My moon gives them 26 each. Another's gives me 26, and two of the three others.
+    assert close(Outcome { hearts: 13.0, queen: 1.0, my_moon: 1.0 }.edge(), 26.0, 1e-9)
+    assert close(Outcome { other_moon: 1.0 }.edge(), 52.0 / 3.0 - 26.0, 1e-9)
+}
+
+test "net: it plays the legal card with the highest edge, the lowest on a tie" {
+    let rules = cards.hearts.HeartsRules.standard()
+    // With every weight at 0, all cards are level.
+    let level = Net.load(file_of(plain(), "F32"))?
+    for i in 0..level.last.len() { level.last[i] = 0.0f32 }
+    for i in 0..level.last_bias.len() { level.last_bias[i] = 0.0f32 }
+    for net in [Net.load(file_of(plain(), "F32"))?, Net.load(file_of(window(), "F32"))?, level] {
+        let choices: u64 = 0
+        let rng = cards.rng.Xoshiro256.from_seed(41)
+        for _ in 0..20 {
+            let st = cards.hearts.HeartsState.single_hand(cards.deal.Deal4.random_fast(mut rng), rules)
+            while st.phase == .Playing {
+                let view = st.observation(st.current_seat())
+                let legal = st.legal_moves()
+                let all = net.outcomes(cards.data.net_input(view, legal), legal)
+                let want: Option<cards.core.Card> = .None
+                let top: f64 = 0.0
+                let scan = legal
+                for row in 0..legal.len().to_u64() {
+                    if scan.pop_lowest() is .Some(card) {
+                        if want is .None || all[row].edge() > top {
+                            want = .Some(card)
+                            top = all[row].edge()
+                        }
+                    }
+                }
+                let card = net.choose(view, legal)
+                assert want == .Some(card)
+                if card != (legal.lowest() ?? card) { choices += 1 }
+                st.apply_play_legal(card)
+            }
+        }
+        // The made-up nets do choose; the level one never leaves the lowest card.
+        assert (choices > 50) == (net.last[0] != 0.0f32)
+        assert choices == 0 || net.last[0] != 0.0f32
+    }
+}
+
+test "net: a file that isn't one of the two nets is refused" {
+    for (tensors, names) in [(plain(), ["net.0", "net.2", "net.4"]), (window(), ["join", "dense", "last"])] {
+        let whole = file_of(tensors, "F32")
+        assert !refused(whole)
+        assert refused(whole[0..whole.len() - 4])
+        assert refused(whole[0..40])
+        assert refused(whole[0..5])
+        assert refused(file_of(tensors, "F16"))
+        // One layer missing, or one of its sizes wrong.
+        for name in names {
+            for part in ["weight", "bias"] {
+                let less: Vec<Made> = []
+                let other: Vec<Made> = []
+                for t in tensors {
+                    let hit = t.name == "${name}.${part}"
+                    let shape = t.shape.clone()
+                    if !hit { less.push(Made { name: t.name.clone(), shape: shape.clone(), number: t.number }) }
+                    if hit { shape[shape.len() - 1] += 1 }
+                    other.push(Made { name: t.name.clone(), shape, number: t.number })
+                }
+                assert refused(file_of(less, "F32"))
+                assert refused(file_of(other, "F32"))
+            }
+        }
+    }
+    assert refused([])
+    // A net with four outputs a card, and a layer wider than can be played.
+    let four = plain()
+    four[4].shape = [208, 8]
+    four[5].shape = [208]
+    assert refused(file_of(four, "F32"))
+    let wide: Vec<Made> = []
+    layer(mut wide, "net.0", 525, MAX_WIDTH + 1)
+    layer(mut wide, "net.2", MAX_WIDTH + 1, 8)
+    layer(mut wide, "net.4", 8, 260)
+    assert refused(file_of(wide, "F32"))
+}
+
+test "net: a header that doesn't fit its data is refused, whatever it claims" {
+    let data = "0123456789abcdef"
+    for (shape, offsets, ok) in [
+        ("[2,2]", "[0,16]", true),
+        ("[4]", "[0,16]", true),
+        ("[3]", "[4,16]", true),
+        ("[3]", "[0,16]", false),
+        ("[2]", "[0,16]", false),
+        ("[4]", "[0,12]", false),
+        ("[5]", "[0,20]", false),
+        ("[4]", "[16,0]", false),
+        ("[3]", "[0,13]", false),
+        ("[0]", "[0,0]", false),
+        ("[4294967296,4294967296]", "[0,16]", false),
+        ("[4]", "[18446744073709551600,18446744073709551615]", false),
+        ("[-4]", "[0,16]", false),
+        ("4", "[0,16]", false),
+        ("[4]", "[0]", false),
+    ] {
+        let head = "{\"t\":{\"dtype\":\"F32\",\"shape\":${shape},\"data_offsets\":${offsets}}}"
+        let file = std.bytes.Bytes.new()
+        file.push_u64_le(head.len())
+        file.push_str(head)
+        file.push_str(data)
+        let read = true
+        let _ = read_tensor(file.view_of(), "t") catch { std.Malformed { .. } => { read = false; Tensor { shape: [], values: [] } } }
+        assert read == ok
+    }
+    let long = std.bytes.Bytes.new()
+    long.push_u64_le(18_446_744_073_709_551_615)
+    long.push_str("{}")
+    assert refused(long.view_of())
+}
