@@ -1,0 +1,91 @@
+namespace cards.contest
+
+const PASS_SEED: u64 = 51
+const DIRS: [cards.hearts.PassDirection; 3] = [.Left, .Right, .Across]
+
+priv fn hand_of(cs: [cards.core.Card]) -> cards.core.CardSet {
+    let out = cards.core.CardSet.empty()
+    for c in cs { out.insert(c) }
+    out
+}
+
+test "passing contest: the highest three go by rank alone, and the first card in the set wins a tie" {
+    let ace_d = cards.core.Card.new(.Diamonds, .Ace)
+    let king_c = cards.core.Card.new(.Clubs, .King)
+    let king_d = cards.core.Card.new(.Diamonds, .King)
+    let king_h = cards.core.Card.new(.Hearts, .King)
+    let queen = cards.core.QUEEN_OF_SPADES
+    let hand = hand_of([queen, king_h, king_d, king_c, ace_d, cards.core.TWO_OF_CLUBS])
+    assert cards.hearts.highest_pass(hand) == hand_of([ace_d, king_c, king_d])
+    assert cards.hearts.heuristic_pass(hand) == hand_of([queen, king_h, ace_d])
+}
+
+test "passing contest: each seat's three cards go the way of the pass, by its own passer" {
+    let rules = cards.hearts.HeartsRules.standard()
+    let passers: [Passer; 4] = [.Random, .Highest, .Heuristic, .Random]
+    for k in 0..30u64 {
+        let (deal, chance_seed) = make_deal(PASS_SEED, k)
+        for dir in DIRS {
+            let state = cards.hearts.HeartsState.from_deal(deal, dir, rules)
+            let a = cards.rng.Xoshiro256.from_stream(chance_seed, 52)
+            let b = cards.rng.Xoshiro256.from_stream(chance_seed, 55)
+            state.apply_passes_legal([
+                cards.hearts.random_pass(deal.hands[0], mut a),
+                cards.hearts.highest_pass(deal.hands[1]),
+                cards.hearts.heuristic_pass(deal.hands[2]),
+                cards.hearts.random_pass(deal.hands[3], mut b),
+            ])
+            let want = cards.hearts.play_hand_heuristic(mut state)
+            assert play_passed_hand(deal, [.Heuristic; 4], passers, dir, [], chance_seed, rules) == want
+        }
+    }
+}
+
+test "passing contest: passers do nothing when nobody passes" {
+    provide { std.tasks.PoolTasks } {
+        let rules = cards.hearts.HeartsRules.standard()
+        let plain = ContestConfig { deals: 200, seed: PASS_SEED }
+        let named = ContestConfig { deals: 200, seed: PASS_SEED, candidate_pass: .Random, baseline_pass: .Highest }
+        assert swapped_pair(.Lowest, .Heuristic, [], plain, rules) == swapped_pair(.Lowest, .Heuristic, [], named, rules)
+    }
+}
+
+test "passing contest: the same passer on both sides is even, and trading passers turns the edge round" {
+    provide { std.tasks.PoolTasks } {
+        let rules = cards.hearts.HeartsRules.standard()
+        for dir in DIRS {
+            let even = ContestConfig { deals: 200, seed: PASS_SEED, pass_dir: dir, candidate_pass: .Random, baseline_pass: .Random }
+            assert both_ways(.Heuristic, .Heuristic, [], even, rules).overall.sum == 0
+            let there = ContestConfig { deals: 200, seed: PASS_SEED, pass_dir: dir, candidate_pass: .Random }
+            let back = ContestConfig { deals: 200, seed: PASS_SEED, pass_dir: dir, baseline_pass: .Random }
+            let a = both_ways(.Heuristic, .Heuristic, [], there, rules)
+            let b = both_ways(.Heuristic, .Heuristic, [], back, rules)
+            assert a.overall.sum != 0
+            assert a.alone.sum == -b.crowd.sum && a.crowd.sum == -b.alone.sum
+            let c = swapped_pair(.Heuristic, .Heuristic, [], there, rules)
+            let d = swapped_pair(.Heuristic, .Heuristic, [], back, rules)
+            assert c.edge.sum != 0
+            assert c.edge.sum == -d.edge.sum
+        }
+    }
+}
+
+test "passing contest: a contest passes in the direction it was given" {
+    provide { std.tasks.PoolTasks } {
+        let rules = cards.hearts.HeartsRules.standard()
+        for dir in DIRS {
+            let want: i64 = 0
+            for k in 0..30u64 {
+                let (deal, chance_seed) = make_deal(PASS_SEED, k)
+                for seat in 0..4u64 {
+                    let passers: [Passer; 4] = [.Random; 4]
+                    passers[seat] = .Heuristic
+                    let scores = play_passed_hand(deal, [.Heuristic; 4], passers, dir, [], chance_seed, rules)
+                    want += score_sum(scores) - scores[seat].to_i64() * 4
+                }
+            }
+            let cfg = ContestConfig { deals: 30, seed: PASS_SEED, pass_dir: dir, baseline_pass: .Random }
+            assert both_ways(.Heuristic, .Heuristic, [], cfg, rules).alone.sum == want
+        }
+    }
+}

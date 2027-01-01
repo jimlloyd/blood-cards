@@ -39,6 +39,26 @@ pub fn Player.choose(
     }
 }
 
+/// How a seat picks the three cards it passes.
+@derive(Copy, Eq, Show)
+pub enum Passer {
+    Heuristic
+    Highest
+    Random
+}
+
+/// The three cards `p` passes from `hand`.
+pub fn Passer.choose(p: Passer, hand: cards.core.CardSet, mut rng: cards.rng.Xoshiro256) -> cards.core.CardSet {
+    match p {
+        .Heuristic => cards.hearts.heuristic_pass(hand)
+        .Highest => cards.hearts.highest_pass(hand)
+        .Random => cards.hearts.random_pass(hand, mut rng)
+    }
+}
+
+/// The first of four streams for passing, one a seat. Play uses 0 to 51.
+priv const PASS_STREAM: u64 = 52
+
 /// Plays a single no-pass Hearts hand with a player assigned to each seat.
 pub fn play_hand(
     deal: cards.deal.Deal4,
@@ -47,7 +67,29 @@ pub fn play_hand(
     chance_seed: u64,
     rules: cards.hearts.HeartsRules,
 ) -> [i16; 4] {
-    let state = cards.hearts.HeartsState.single_hand(deal, rules)
+    play_passed_hand(deal, players, [.Heuristic; 4], .Hold, nets, chance_seed, rules)
+}
+
+/// Plays a single Hearts hand in which every seat first passes three cards in direction `pass_dir` (`.Hold`: nobody
+/// passes), with a player and a passer assigned to each seat.
+pub fn play_passed_hand(
+    deal: cards.deal.Deal4,
+    players: [Player; 4],
+    passers: [Passer; 4],
+    pass_dir: cards.hearts.PassDirection,
+    nets: [cards.net.Net],
+    chance_seed: u64,
+    rules: cards.hearts.HeartsRules,
+) -> [i16; 4] {
+    let state = cards.hearts.HeartsState.from_deal(deal, pass_dir, rules)
+    if pass_dir != .Hold {
+        let passes: [cards.core.CardSet; 4] = [cards.core.CardSet.empty(); 4]
+        for s in 0..4u64 {
+            let rng = cards.rng.Xoshiro256.from_stream(chance_seed, PASS_STREAM + s)
+            passes[s] = passers[s].choose(deal.hands[s], mut rng)
+        }
+        state.apply_passes_legal(passes)
+    }
     while state.phase == .Playing {
         let seat = state.current_seat()
         let stream_id: u64 = seat.index() * 13 + state.trick_no.to_u64()
@@ -105,12 +147,16 @@ pub fn Edge.std_error(e: Edge) -> f64 {
     (sxx / (n * (n - 1.0))).sqrt() / abs_unit
 }
 
-/// Configuration selecting which deals a contest plays.
+/// Configuration selecting which deals a contest plays, and how cards are passed in them.
 @derive(Copy, Eq, Show)
 pub struct ContestConfig {
     pub deals: u64 = 10_000
     pub seed: u64 = 1
     pub first_deal: u64 = 0
+    /// The direction of the pass in every deal. `.Hold`, the default, plays without passing, and the passers do nothing.
+    pub pass_dir: cards.hearts.PassDirection = .Hold
+    pub candidate_pass: Passer = .Heuristic
+    pub baseline_pass: Passer = .Heuristic
 }
 
 /// Result of a swapped-pair contest (two games per deal).
@@ -156,9 +202,30 @@ priv struct ContestChunk {
     start_deal: u64
     count: u64
     seed: u64
-    candidate: Player
-    baseline: Player
+    candidate: Side
+    baseline: Side
+    pass_dir: cards.hearts.PassDirection
     rules: cards.hearts.HeartsRules
+}
+
+/// One side of a contest: who plays its cards, and who picks the cards it passes.
+@derive(Copy)
+priv struct Side {
+    player: Player
+    passer: Passer
+}
+
+/// Plays `deal` once with a side in each seat.
+priv fn ContestChunk.play(
+    c: ContestChunk,
+    deal: cards.deal.Deal4,
+    sides: [Side; 4],
+    nets: [cards.net.Net],
+    chance_seed: u64,
+) -> [i16; 4] {
+    let players: [Player; 4] = [sides[0].player, sides[1].player, sides[2].player, sides[3].player]
+    let passers: [Passer; 4] = [sides[0].passer, sides[1].passer, sides[2].passer, sides[3].passer]
+    play_passed_hand(deal, players, passers, c.pass_dir, nets, chance_seed, c.rules)
 }
 
 priv fn make_deal(seed: u64, deal_no: u64) -> (cards.deal.Deal4, u64) {
@@ -192,8 +259,9 @@ priv fn build_chunks(
             start_deal: cursor,
             count,
             seed: cfg.seed,
-            candidate,
-            baseline,
+            candidate: Side { player: candidate, passer: cfg.candidate_pass },
+            baseline: Side { player: baseline, passer: cfg.baseline_pass },
+            pass_dir: cfg.pass_dir,
             rules,
         })
         cursor += count
@@ -212,16 +280,16 @@ priv fn run_swapped_chunk(c: ContestChunk, nets: [cards.net.Net]) -> SwappedPair
         let o1: u64 = if rem == 0 { 2 } else { 1 }
         let o2: u64 = if rem == 2 { 2 } else { 3 }
 
-        let p1: [Player; 4] = [c.baseline; 4]
+        let p1: [Side; 4] = [c.baseline; 4]
         p1[0] = c.candidate
         p1[mate] = c.candidate
 
-        let p2: [Player; 4] = [c.candidate; 4]
+        let p2: [Side; 4] = [c.candidate; 4]
         p2[0] = c.baseline
         p2[mate] = c.baseline
 
-        let s1 = play_hand(deal, p1, nets, chance_seed, c.rules)
-        let s2 = play_hand(deal, p2, nets, chance_seed, c.rules)
+        let s1 = c.play(deal, p1, nets, chance_seed)
+        let s2 = c.play(deal, p2, nets, chance_seed)
 
         let cand1: i64 = s1[0].to_i64() + s1[mate].to_i64()
         let base1: i64 = s1[o1].to_i64() + s1[o2].to_i64()
@@ -247,17 +315,17 @@ priv fn run_both_ways_chunk(c: ContestChunk, nets: [cards.net.Net]) -> BothWays 
 
         let alone_sum: i64 = 0
         for seat_idx in 0..4u64 {
-            let players: [Player; 4] = [c.baseline; 4]
+            let players: [Side; 4] = [c.baseline; 4]
             players[seat_idx] = c.candidate
-            let scores = play_hand(deal, players, nets, chance_seed, c.rules)
+            let scores = c.play(deal, players, nets, chance_seed)
             alone_sum += score_sum(scores) - scores[seat_idx].to_i64() * 4
         }
 
         let crowd_sum: i64 = 0
         for seat_idx in 0..4u64 {
-            let players: [Player; 4] = [c.candidate; 4]
+            let players: [Side; 4] = [c.candidate; 4]
             players[seat_idx] = c.baseline
-            let scores = play_hand(deal, players, nets, chance_seed, c.rules)
+            let scores = c.play(deal, players, nets, chance_seed)
             crowd_sum += scores[seat_idx].to_i64() * 4 - score_sum(scores)
         }
 

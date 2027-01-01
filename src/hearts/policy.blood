@@ -14,6 +14,12 @@ pub fn random_pass(hand: cards.core.CardSet, mut rng: cards.rng.Xoshiro256) -> c
     chosen
 }
 
+/// Selects the 3 highest-ranked cards of `hand` for passing, whatever their suits. Between equal ranks, the card that
+/// comes first in the set goes first.
+pub fn highest_pass(hand: cards.core.CardSet) -> cards.core.CardSet {
+    top_three(hand, { c => c.rank().to_u8() })
+}
+
 /// Selects a uniformly random legal card from `legal` (zero heap allocations).
 pub fn random_play(legal: cards.core.CardSet, mut rng: cards.rng.Xoshiro256) -> cards.core.Card {
     let k: u8 = rng.below_u64(legal.len().to_u64()).to_u8()
@@ -33,8 +39,8 @@ priv fn pass_danger_score(c: cards.core.Card) -> u8 {
     c.rank().to_u8()
 }
 
-/// Fast zero-allocation heuristic pass: sheds QS, AS/KS, high Hearts, then highest ranks.
-pub fn heuristic_pass(hand: cards.core.CardSet) -> cards.core.CardSet {
+/// The 3 cards of `hand` with the highest `score`. Between equal scores, the card that comes first in the set goes first.
+priv fn top_three(hand: cards.core.CardSet, score: fn(cards.core.Card) -> u8) -> cards.core.CardSet {
     let rem: cards.core.CardSet = hand
     let chosen: cards.core.CardSet = cards.core.CardSet.empty()
     for _ in 0..3u64 {
@@ -43,7 +49,7 @@ pub fn heuristic_pass(hand: cards.core.CardSet) -> cards.core.CardSet {
         let first: bool = true
         let scan: cards.core.CardSet = rem
         while scan.pop_lowest() is .Some(c) {
-            let sc = pass_danger_score(c)
+            let sc = score(c)
             if first || sc > best_score {
                 best_card = c
                 best_score = sc
@@ -54,6 +60,11 @@ pub fn heuristic_pass(hand: cards.core.CardSet) -> cards.core.CardSet {
         chosen.insert(best_card)
     }
     chosen
+}
+
+/// Fast zero-allocation heuristic pass: sheds QS, AS/KS, high Hearts, then highest ranks.
+pub fn heuristic_pass(hand: cards.core.CardSet) -> cards.core.CardSet {
+    top_three(hand, { c => pass_danger_score(c) })
 }
 
 priv fn lowest_rank_card(set: cards.core.CardSet) -> cards.core.Card {

@@ -30,3 +30,26 @@ test "players: a net that can't be read is named" {
     assert player_refusal("net:18446744073709551616:a").contains("overflow")
     assert player_refusal("nets").contains("net:N:FILE")
 }
+
+test "players: the pass and both passers reach the contest, and nobody passes unless asked" {
+    let plain = parse_args(["--mode", "contest", "--candidate", "random", "--baseline", "random"])?
+    assert plain.pass_dir == .Hold && plain.candidate_pass == .Heuristic && plain.baseline_pass == .Heuristic
+    let opts = parse_args([
+        "--mode", "contest", "--candidate", "random", "--baseline", "random",
+        "--pass-dir", "across", "--candidate-pass", "highest", "--baseline-pass", "random",
+    ])?
+    assert opts.pass_dir == .Across && opts.candidate_pass == .Highest && opts.baseline_pass == .Random
+}
+
+test "players: a pass that isn't one is named" {
+    for flag in ["--pass-dir", "--candidate-pass", "--baseline-pass"] {
+        let why = ""
+        let _ = parse_args([flag.clone(), "sideways"]) catch {
+            CliError { msg } => {
+                why = msg
+                CliOpts {}
+            }
+        }
+        assert why.contains("sideways")
+    }
+}
