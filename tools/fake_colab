@@ -89,8 +89,10 @@ def tool():
         print("\n".join(f"{line} | Shape: Standard | Variant: TPU" for line in lines)
               or "[colab] No active sessions found on server.")
     elif command == "new":
-        if wrong == "refuse":
-            sys.exit("[colab] Backend returned HTTP 503 while allocating V5E1.")
+        print(f"[colab] Creating session '{option('-s')}'...", flush=True)
+        if wrong in ("refuse", "504"):
+            code = 503 if wrong == "refuse" else 504
+            sys.exit(f"[colab] Backend returned HTTP {code} while allocating V5E1. If this is a new account, open Colab once.")
         if wrong == "no answer":
             sys.exit("[colab] Allocation request for V5E1 timed out.")
         rent("?")

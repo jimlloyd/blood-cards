@@ -6,9 +6,10 @@ It rents the machine, builds the labeller there, labels val, test, train0, train
 as it's finished, and stops the machine however the run ends. When Colab takes a machine back, it asks for another and
 carries on. It needs Google's `colab` command, signed in. The same command again carries on from the parts already in OUT.
 
-If a machine may have been left running, the run says so and gives the command that stops it. Only `kill -9`, or this
-computer going to sleep or off, can leave one without a word: then look at `colab sessions`. That says "No active sessions
-found" and exits 0 when the sign-in has failed, too, so a run that says "stopped" then can be wrong.
+If a machine may have been left running, the run says so, here and in OUT/MACHINE-MAY-BE-RUNNING.txt, with the command that
+stops it. It tries to stop it for an hour first, and ctrl-C doesn't end that. Only `kill -9`, or this computer going to
+sleep or off, can leave one without a word: then look at `colab sessions`. That says "No active sessions found" and exits 0
+when the sign-in has failed, too, so a run that says "stopped" then can be wrong.
 """
 import argparse
 import collections
@@ -33,7 +34,9 @@ FACTS, INPUT = ".facts.safetensors", ".input.safetensors"
 VAL, TEST = 800000, 900000      # their first deals
 SILENCE = 600                   # give up when the machine hasn't answered for this many seconds
 SIGNALS = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM]
-REFUSALS = "Allocation refused|Backend rejected|Backend returned HTTP"      # `new` got an answer, and it was no
+REFUSALS = "Allocation refused|Backend rejected|Backend returned HTTP 503"      # `new` got an answer, and it was no
+OURS, ALARM = "labels-", "MACHINE-MAY-BE-RUNNING.txt"
+QUIET, TRYING = 180, 3600       # seconds of trying to stop a machine: before the alarm, and in all
 LIMITS = {"new": 1200, "upload": 900, "download": 900}      # seconds for one colab command; 120 for the others
 
 Part = collections.namedtuple("Part", "name first deals worlds")
@@ -93,11 +96,6 @@ def say(text):
     print(time.strftime("%H:%M:%S"), text, flush=True)
 
 
-def shout(text):
-    """On stderr, which a ctrl-C doesn't take away when the output goes through `tee`."""
-    print("\n" + "".join(f"!!! {line}\n" for line in text.splitlines()), file=sys.stderr, flush=True)
-
-
 def arguments():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("net", type=pathlib.Path, help="the net that plays and labels the deals")
@@ -111,8 +109,8 @@ def arguments():
     p.add_argument("--seed", type=int, default=1001, help="default: 1001")
     p.add_argument("--commit", default="HEAD", help="the blood-cards commit to build (default: this checkout's)")
     p.add_argument("--colab", default="colab", help="the colab command (default: colab)")
-    p.add_argument("--wait", type=float, default=30, help="minutes to keep asking for each machine (default: 30)")
-    p.add_argument("--hours", type=float, default=6, help="stop everything after this long (default: 6)")
+    p.add_argument("--wait", type=float, default=120, help="minutes to keep asking for each machine (default: 120)")
+    p.add_argument("--hours", type=float, default=10, help="stop everything after this long (default: 10)")
     p.add_argument("--every", type=float, default=30, help="seconds between looks at the machine (default: 30)")
     a = p.parse_args()
     if not a.net.is_file():
@@ -176,12 +174,12 @@ def interruptible():
 class Machine:
     """One rented machine, by a name no other session has."""
 
-    def __init__(self, colab, every, before=()):
-        self.colab, self.every = colab, every
+    def __init__(self, colab, every, out, before=()):
+        self.colab, self.every, self.out = colab, every, out
         self.before = before    # the account's machines before the run first asked for one
-        self.name = "labels-" + secrets.token_hex(3)
+        self.name = OURS + secrets.token_hex(3)
         self.endpoint = None    # the name Colab itself gives it, once a list has shown it
-        self.unanswered = False     # did the last request end without an answer?
+        self.unanswered = False     # has a request got no answer, and none since got a machine?
 
     def run(self, command, *args):
         """One colab command, as (did it work, what it said). A ctrl-C in the terminal doesn't reach it."""
@@ -210,7 +208,8 @@ class Machine:
                 if e not in self.before and e != self.endpoint and name == "?" and hardware == "V5E1"]
 
     def rent(self, minutes):
-        until = time.monotonic() + minutes * 60
+        until, times, last = time.monotonic() + minutes * 60, 0, ""
+        say("asking for a v5e-1 (ctrl-C waits for the answer)")
         while True:
             machines = self.listed()
             if machines is None:
@@ -218,15 +217,18 @@ class Machine:
             elif self.unexplained(machines):
                 sys.exit("FAILED: a v5e-1 with no name has appeared, and we won't rent a second")
             else:
-                say("asking for a v5e-1 (ctrl-C waits for the answer)")
                 ok, said = self.run("new", "-s", self.name, "--tpu", "v5e1")
-                self.unanswered = not ok and not re.search(REFUSALS, said)
+                self.unanswered = not ok and (self.unanswered or not re.search(REFUSALS, said))
                 self.listed()
                 if ok:
                     return say(f"got one: {self.name}, {self.endpoint or 'but the list of machines failed'}")
-                say(f"refused: {said}")
+                times, previous = times + 1, last
+                last = "".join(said.splitlines()[-1:]).split(". ")[0][:100]
+                if last != previous or times % 10 == 0:
+                    say(f"refused {times} time{'s' * (times > 1)}, last: {last}")
             if time.monotonic() > until:
-                sys.exit(f"FAILED: no v5e-1 in {minutes:g} minutes. The same command carries on from the parts that are here.")
+                sys.exit(f"FAILED: no v5e-1 in {minutes:g} minutes, refused {times} times, last: {last}. "
+                         "The same command carries on from the parts that are here.")
             with interruptible():
                 time.sleep(self.every)
 
@@ -257,25 +259,43 @@ class Machine:
         """Stop the machine, and look whether anything that may be ours is still listed. The endpoint is for when the tool
         has forgotten our name. Nothing is printed before the stop: ctrl-C also ends a `tee` that reads this, and then
         printing is an error."""
-        for attempt in range(10):
-            if attempt:
-                time.sleep(self.every)
-            self.run("stop", "-s", self.endpoint if attempt and self.endpoint else self.name)
-            machines = self.listed()
-            if machines is not None and not self.ours(machines):
+        began, name, alarmed = time.monotonic(), self.name, False
+        while True:
+            self.run("stop", "-s", name)
+            machines, spent = self.listed(), time.monotonic() - began
+            if machines is not None and not self.ours(machines) or spent > TRYING:
                 break
-        left = [self.endpoint or self.name] if machines is None else self.ours(machines) + self.unexplained(machines)
-        if not left and self.unanswered:
-            shout("THE LAST REQUEST GOT NO ANSWER, SO COLAB MAY STILL GRANT A MACHINE, AND THAT COSTS MONEY\n"
-                  f"Nothing of ours is listed now. In a few minutes, look again with: {self.colab} sessions")
+            name = self.endpoint or self.name
+            if spent > QUIET and not alarmed:
+                self.alarm([name], f"Still trying to stop it, for up to {TRYING / 60:.0f} minutes in all.")
+                alarmed = True
+            time.sleep(self.every)
+        left = [name] if machines is None else self.ours(machines) + self.unexplained(machines)
+        if left:
+            self.alarm(left)
             return False
-        if not left:
-            say("stopped: the account's list has no machine of ours")
-            return True
-        shout(f"A MACHINE MAY STILL BE RUNNING, AND COSTING MONEY\nLook with: {self.colab} sessions\n"
-              "Unless somebody else opened it, stop it with:\n" + "".join(f"  {self.colab} stop -s {name}\n" for name in left)
-              + "Or stop it at https://colab.research.google.com")
-        return False
+        if self.unanswered:
+            self.shout("A REQUEST GOT NO ANSWER, SO COLAB MAY STILL GRANT A MACHINE, AND THAT COSTS MONEY\n"
+                       f"Nothing of ours is listed now. In a few minutes, look again with: {self.colab} sessions")
+            return False
+        # An earlier alarm can be about any v5e-1 without a name, or with one of our names.
+        if not any(hardware == "V5E1" and (name == "?" or name.startswith(OURS)) for name, hardware in machines.values()):
+            (self.out / ALARM).unlink(missing_ok=True)
+        say("stopped: the account's list has no machine of ours from this run")
+        return True
+
+    def alarm(self, names, more=""):
+        self.shout(f"A MACHINE MAY STILL BE RUNNING, AND COSTING MONEY\nLook with: {self.colab} sessions\n"
+                   "Unless somebody else opened it, stop it with:\n"
+                   + "".join(f"  {self.colab} stop -s {name}\n" for name in names) + "Or stop it at https://colab.research.google.com\n" + more)
+
+    def shout(self, text):
+        """To a file first, because a ctrl-C can take the output and stderr away. Neither may end the tries to stop it."""
+        text = f"{time.strftime('%d %B, %H:%M:%S')}\n{text}"
+        with contextlib.suppress(OSError), open(self.out / ALARM, "a") as f:
+            f.write(text.rstrip() + "\n\n")
+        with contextlib.suppress(OSError):
+            print("\n" + "".join(f"!!! {line}\n" for line in text.splitlines()), file=sys.stderr, flush=True)
 
 
 def fetch(machine, name, sums, out):
@@ -332,14 +352,18 @@ def label(machine, net, work, todo, out):
 
 def label_all(a, settings, todo):
     """Label every part on `todo`, on as many machines as it takes. Gives how many of them were lost."""
-    before = Machine(a.colab, a.every).listed()
+    before = Machine(a.colab, a.every, a.out).listed()
     if before is None:
         sys.exit("FAILED: the colab command can't list the account's machines. Is it signed in?")
+    for endpoint, (name, _) in before.items():
+        if name.startswith(OURS):
+            say(f"WARNING: {name}, {endpoint}, is from an earlier run, or from one that's still going. "
+                f"If nothing is using it, stop it with: {a.colab} stop -s {name}")
     lost = in_vain = 0
     while True:
         with interruptible():
             pass    # a signal may have come while the last machine was stopped
-        machine, had = Machine(a.colab, a.every, before), len(todo)
+        machine, had = Machine(a.colab, a.every, a.out, before), len(todo)
         work = WORK.format(net=settings["net_sha256"], repo=REPO, commit=settings["commit"], seed=a.seed,
                            parts="\n".join(" ".join(map(str, p)) for p in todo))
         try:
@@ -376,6 +400,8 @@ def main():
     settings = {"net_sha256": hashlib.sha256(a.net.read_bytes()).hexdigest(), "commit": commit.stdout.strip(),
                 "seed": a.seed, "first_deal": a.first_deal, "deals": a.deals, "part": a.part, "worlds": a.worlds,
                 "held_out": a.held_out, "test_worlds": a.test_worlds}
+    if (a.out / ALARM).exists():
+        say(f"WARNING: an earlier run left {a.out / ALARM}:\n{(a.out / ALARM).read_text()}")
     check_folder(a.out, settings)
     parts, lost = all_parts(a), 0
     todo = [p for p in parts if not all((a.out / (p.name + end)).exists() for end in (FACTS, INPUT))]
