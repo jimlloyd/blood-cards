@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""A stand-in for Google's `colab`, for test_label_on_colab.py. Its machine is a folder, $FAKE_COLAB/machine.
+"""A stand-in for Google's `colab`, for test_label_on_colab.py. Its machine is a folder, and $FAKE_COLAB/machine
+links to it. Each machine gets a new one, so that what a dead one was still doing can't reach the next.
 
 It answers as the real one does: a lost connection or an error on the machine is exit code 1, and a machine is listed by
 name only while the tool remembers it. $FAKE_COLAB/plan.json says what goes wrong: {"new 1": "refuse"} refuses the first
-`new`. Every call is a line in $FAKE_COLAB/calls.
+`new`, and {"others": {LINE: 3}} has LINE in the account's list from the third `sessions` on. Every call is a line in
+$FAKE_COLAB/calls.
 
 On the machine, the same file is also curl, apt-get, sha256sum, blood and the labeller, by the name it's called with.
-Each of them adds its name to $FAKE_COLAB/ran. $FAKE_CARDS is a real labeller to use in place of that one.
+Each of them adds its command line to $FAKE_COLAB/ran. $FAKE_CARDS is a real labeller to use in place of that one.
 """
 import json
 import os
@@ -29,7 +31,7 @@ def option(name):
 
 def on_the_machine():
     with open(HOME / "ran", "a") as f:
-        f.write(ME + "\n")
+        f.write(" ".join([ME, *ARGS]) + "\n")
     if ME == "curl":
         with tarfile.open(ARGS[-1].split("/")[-1], "w:gz") as tar:
             tar.add(MACHINE / "fakes/blood", "blood")
@@ -53,21 +55,23 @@ def on_the_machine():
 
 
 def die():
-    gone = HOME / f"gone{time.monotonic_ns()}"
-    MACHINE.rename(gone)
-    shutil.rmtree(gone, ignore_errors=True)
+    folder = MACHINE.resolve()
+    MACHINE.unlink()
+    shutil.rmtree(folder, ignore_errors=True)
     SESSION.unlink()
 
 
 def rent(name):
-    (MACHINE / "fakes").mkdir(parents=True)
+    folder = HOME / f"machine{time.monotonic_ns()}"
+    (folder / "fakes").mkdir(parents=True)
+    MACHINE.symlink_to(folder)
     for fake in ("curl", "apt-get", "sha256sum", "blood", "cards"):
         (MACHINE / "fakes" / fake).symlink_to(os.path.realpath(__file__))
     SESSION.write_text(name)
 
 
 def here(path):
-    return path.replace("/content", str(MACHINE))
+    return path.replace("/content", str(MACHINE.resolve()))
 
 
 def tool():
@@ -80,15 +84,19 @@ def tool():
     if wrong == "fail":
         sys.exit("RuntimeError: Connection was lost.")
     if command == "sessions":
-        print(f"[{session}] m-s-fake | Hardware: V5E1 | Shape: Standard | Variant: TPU" if session
-              else "[colab] No active sessions found on server.")
+        lines = [f"[{session}] m-s-fake | Hardware: V5E1"] if session else []
+        lines += [line for line, since in PLAN.get("others", {}).items() if count >= since]
+        print("\n".join(f"{line} | Shape: Standard | Variant: TPU" for line in lines)
+              or "[colab] No active sessions found on server.")
     elif command == "new":
         if wrong == "refuse":
             sys.exit("[colab] Backend returned HTTP 503 while allocating V5E1.")
+        if wrong == "no answer":
+            sys.exit("[colab] Allocation request for V5E1 timed out.")
         rent("?")
+        time.sleep(PLAN.get("new seconds", 0))
         if wrong == "lose":
             sys.exit("[colab] Allocation request for V5E1 timed out.")
-        time.sleep(PLAN.get("new seconds", 0))
         SESSION.write_text(option("-s"))
     elif command == "stop":
         if session is None or option("-s") not in (session, "m-s-fake"):
@@ -102,6 +110,9 @@ def tool():
     elif wrong == "forget":
         SESSION.write_text("?")
         sys.exit("[colab] Session appears to be lost (404/401). Cleaning up.")
+    elif wrong == "silence" or (MACHINE / "silent").exists():
+        (MACHINE / "silent").touch()
+        sys.exit("RuntimeError: Connection was lost.")
     elif command == "upload":
         shutil.copy(ARGS[-2], here(ARGS[-1]))
     elif command == "download":
@@ -113,7 +124,7 @@ def tool():
             content = pathlib.Path(here(other)).read_bytes()
         pathlib.Path(ARGS[-1]).write_bytes(content)
     elif command == "exec":
-        env = {**os.environ, "PATH": f"{MACHINE}/fakes:{os.environ['PATH']}"}
+        env = {**os.environ, "PATH": f"{MACHINE.resolve()}/fakes:{os.environ['PATH']}"}
         p = subprocess.run([sys.executable, "-c", here(pathlib.Path(option("-f")).read_text())], env=env, cwd=MACHINE,
                            stdin=subprocess.DEVNULL)
         sys.exit("RuntimeError: Connection was lost." if wrong == "lose" else bool(p.returncode))

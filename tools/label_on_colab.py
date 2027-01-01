@@ -3,12 +3,16 @@
     python3 tools/label_on_colab.py NET OUT FIRST_DEAL [--deals N] [--worlds W] [--part N] ...
 
 It rents the machine, builds the labeller there, labels val, test, train0, train1 and so on, downloads each part into OUT
-as it's finished, and stops the machine however the run ends. It needs Google's `colab` command, signed in. The same
-command again carries on from the parts already in OUT. Only `kill -9`, or this computer going to sleep or off, can leave
-the machine running: then look at `colab sessions`.
+as it's finished, and stops the machine however the run ends. When Colab takes a machine back, it asks for another and
+carries on. It needs Google's `colab` command, signed in. The same command again carries on from the parts already in OUT.
+
+If a machine may have been left running, the run says so and gives the command that stops it. Only `kill -9`, or this
+computer going to sleep or off, can leave one without a word: then look at `colab sessions`. That says "No active sessions
+found" and exits 0 when the sign-in has failed, too, so a run that says "stopped" then can be wrong.
 """
 import argparse
 import collections
+import contextlib
 import hashlib
 import json
 import pathlib
@@ -28,7 +32,8 @@ REPO = "https://github.com/rheged-project/blood-cards"
 FACTS, INPUT = ".facts.safetensors", ".input.safetensors"
 VAL, TEST = 800000, 900000      # their first deals
 SILENCE = 600                   # give up when the machine hasn't answered for this many seconds
-SIGNALS = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM]
+SIGNALS = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM]
+REFUSALS = "Allocation refused|Backend rejected|Backend returned HTTP"      # `new` got an answer, and it was no
 LIMITS = {"new": 1200, "upload": 900, "download": 900}      # seconds for one colab command; 120 for the others
 
 Part = collections.namedtuple("Part", "name first deals worlds")
@@ -88,6 +93,11 @@ def say(text):
     print(time.strftime("%H:%M:%S"), text, flush=True)
 
 
+def shout(text):
+    """On stderr, which a ctrl-C doesn't take away when the output goes through `tee`."""
+    print("\n" + "".join(f"!!! {line}\n" for line in text.splitlines()), file=sys.stderr, flush=True)
+
+
 def arguments():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("net", type=pathlib.Path, help="the net that plays and labels the deals")
@@ -101,7 +111,7 @@ def arguments():
     p.add_argument("--seed", type=int, default=1001, help="default: 1001")
     p.add_argument("--commit", default="HEAD", help="the blood-cards commit to build (default: this checkout's)")
     p.add_argument("--colab", default="colab", help="the colab command (default: colab)")
-    p.add_argument("--wait", type=float, default=30, help="minutes to keep asking for a machine (default: 30)")
+    p.add_argument("--wait", type=float, default=30, help="minutes to keep asking for each machine (default: 30)")
     p.add_argument("--hours", type=float, default=6, help="stop everything after this long (default: 6)")
     p.add_argument("--every", type=float, default=30, help="seconds between looks at the machine (default: 30)")
     a = p.parse_args()
@@ -148,13 +158,30 @@ def check_on_github(commit):
         sys.exit(f"Can't get commit {commit} from {REPO}. Push it first, or name another with --commit. Git says: {p.stderr.strip()}")
 
 
+class Lost(Exception):
+    """The machine is gone, or has stopped answering."""
+
+
+@contextlib.contextmanager
+def interruptible():
+    """Let a signal end the run here. Everywhere else it waits: a request for a machine that's cut short can leave one that
+    we have no name for, and a stop that's cut short leaves one running."""
+    try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+
+
 class Machine:
     """One rented machine, by a name no other session has."""
 
-    def __init__(self, colab, every):
+    def __init__(self, colab, every, before=()):
         self.colab, self.every = colab, every
+        self.before = before    # the account's machines before the run first asked for one
         self.name = "labels-" + secrets.token_hex(3)
-        self.endpoint = None    # the name Colab itself gives it
+        self.endpoint = None    # the name Colab itself gives it, once a list has shown it
+        self.unanswered = False     # did the last request end without an answer?
 
     def run(self, command, *args):
         """One colab command, as (did it work, what it said). A ctrl-C in the terminal doesn't reach it."""
@@ -170,36 +197,41 @@ class Machine:
         """Every machine the account has, as {endpoint: (name, hardware)}, or None if the tool can't say."""
         ok, said = self.run("sessions")
         found = re.findall(r"^\[(.+?)\] (\S+) \| Hardware: (\S+)", said, re.M)
+        self.endpoint = next((endpoint for name, endpoint, _ in found if ok and name == self.name), self.endpoint)
         return {endpoint: (name, hardware) for name, endpoint, hardware in found} if ok else None
 
+    def ours(self, machines):
+        return [e for e, (name, _) in machines.items() if e == self.endpoint or name == self.name]
+
+    def unexplained(self, machines):
+        """The v5e-1s that came during the run and have no name here. Each may be ours, from a request whose answer was
+        lost, or may have been opened by hand."""
+        return [e for e, (name, hardware) in machines.items()
+                if e not in self.before and e != self.endpoint and name == "?" and hardware == "V5E1"]
+
     def rent(self, minutes):
-        before, until = self.listed(), time.monotonic() + minutes * 60
-        if before is None:
-            sys.exit("FAILED: the colab command can't list the account's machines. Is it signed in?")
+        until = time.monotonic() + minutes * 60
         while True:
-            say("asking for a v5e-1 (ctrl-C waits for the answer)")
-            # Cut short, a request can leave a machine that we have no name for.
-            signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
-            try:
+            machines = self.listed()
+            if machines is None:
+                say("can't list the account's machines, so not asking for one yet")
+            elif self.unexplained(machines):
+                sys.exit("FAILED: a v5e-1 with no name has appeared, and we won't rent a second")
+            else:
+                say("asking for a v5e-1 (ctrl-C waits for the answer)")
                 ok, said = self.run("new", "-s", self.name, "--tpu", "v5e1")
-                now = self.listed() or {}
-                self.endpoint = next((e for e, (name, _) in now.items() if name == self.name), None)
-            finally:
-                signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
-            if ok:
-                return say(f"got one: {self.name}, {self.endpoint}")
-            say(f"refused: {said}")
-            for endpoint, (name, hardware) in now.items():
-                if endpoint not in before and name == "?" and hardware == "V5E1":
-                    sys.exit(f"FAILED: a v5e-1 with no name, {endpoint}, appeared while we asked. It may be ours, and it costs "
-                             f"money. If nobody else opened it, run: {self.colab} stop -s {endpoint}")
+                self.unanswered = not ok and not re.search(REFUSALS, said)
+                self.listed()
+                if ok:
+                    return say(f"got one: {self.name}, {self.endpoint or 'but the list of machines failed'}")
+                say(f"refused: {said}")
             if time.monotonic() > until:
-                sys.exit(f"FAILED: no v5e-1 in {minutes:g} minutes")
-            before = now or before
-            time.sleep(self.every)
+                sys.exit(f"FAILED: no v5e-1 in {minutes:g} minutes. The same command carries on from the parts that are here.")
+            with interruptible():
+                time.sleep(self.every)
 
     def insist(self, command, *args):
-        """Run a command on the machine until it works. Ends the run if the machine is gone or stays silent."""
+        """Run a command on the machine until it works, or the machine is lost."""
         since = time.monotonic()
         while True:
             ok, said = self.run(command, "-s", self.name, *args)
@@ -208,9 +240,11 @@ class Machine:
             say(f"{command} didn't work, trying again: {''.join(said.splitlines()[-1:])}")
             machines = self.listed()
             if machines is not None and self.name not in [name for name, _ in machines.values()]:
-                sys.exit("FAILED: the machine is gone. The same command carries on from the parts that are here.")
+                if self.endpoint in machines:
+                    raise Lost("it's still in the account's list, but the colab command has forgotten it")
+                raise Lost("it's gone from the account's list, so Colab may have taken it back")
             if time.monotonic() - since > SILENCE:
-                sys.exit("FAILED: the machine stopped answering. The same command carries on from the parts that are here.")
+                raise Lost("it stopped answering")
             time.sleep(self.every)
 
     def execute(self, code):
@@ -220,19 +254,27 @@ class Machine:
             return self.insist("exec", "-f", f.name, "--timeout", "60")
 
     def give_back(self):
-        """Stop the machine, and look whether it's gone. The endpoint is for when the tool has forgotten our name.
-        Nothing is printed before that: ctrl-C also ends a `tee` that reads this, and then printing is an error."""
+        """Stop the machine, and look whether anything that may be ours is still listed. The endpoint is for when the tool
+        has forgotten our name. Nothing is printed before the stop: ctrl-C also ends a `tee` that reads this, and then
+        printing is an error."""
         for attempt in range(10):
             if attempt:
                 time.sleep(self.every)
             self.run("stop", "-s", self.endpoint if attempt and self.endpoint else self.name)
             machines = self.listed()
-            names = [name for name, _ in (machines or {}).values()]
-            if machines is not None and self.endpoint not in machines and self.name not in names:
-                say(f"stopped: {self.name} isn't in the account's list of machines")
-                return True
-        say(f"\n\n!!! THE MACHINE MAY STILL BE RUNNING, AND COSTING MONEY !!!\n!!! Run: {self.colab} sessions\n"
-            f"!!! Then: {self.colab} stop -s {self.endpoint or self.name}\n!!! Or stop it at https://colab.research.google.com\n")
+            if machines is not None and not self.ours(machines):
+                break
+        left = [self.endpoint or self.name] if machines is None else self.ours(machines) + self.unexplained(machines)
+        if not left and self.unanswered:
+            shout("THE LAST REQUEST GOT NO ANSWER, SO COLAB MAY STILL GRANT A MACHINE, AND THAT COSTS MONEY\n"
+                  f"Nothing of ours is listed now. In a few minutes, look again with: {self.colab} sessions")
+            return False
+        if not left:
+            say("stopped: the account's list has no machine of ours")
+            return True
+        shout(f"A MACHINE MAY STILL BE RUNNING, AND COSTING MONEY\nLook with: {self.colab} sessions\n"
+              "Unless somebody else opened it, stop it with:\n" + "".join(f"  {self.colab} stop -s {name}\n" for name in left)
+              + "Or stop it at https://colab.research.google.com")
         return False
 
 
@@ -263,10 +305,10 @@ def fetch(machine, name, sums, out):
 
 
 def label(machine, net, work, todo, out):
-    """Start the work on the machine, and collect each part as it's finished."""
+    """Start the work on the machine, and collect each part as it's finished. Takes the parts that are here off `todo`."""
     machine.insist("upload", str(net), "/content/net.safetensors")
     machine.execute(START.format(work=work))
-    todo, tries, shown = list(todo), collections.Counter(), 0
+    tries, shown = collections.Counter(), 0
     while todo:
         status = json.loads(re.search("^STATUS (.*)", machine.execute(LOOK), re.M)[1])
         log = status["log"].splitlines()
@@ -288,6 +330,38 @@ def label(machine, net, work, todo, out):
             time.sleep(machine.every)
 
 
+def label_all(a, settings, todo):
+    """Label every part on `todo`, on as many machines as it takes. Gives how many of them were lost."""
+    before = Machine(a.colab, a.every).listed()
+    if before is None:
+        sys.exit("FAILED: the colab command can't list the account's machines. Is it signed in?")
+    lost = in_vain = 0
+    while True:
+        with interruptible():
+            pass    # a signal may have come while the last machine was stopped
+        machine, had = Machine(a.colab, a.every, before), len(todo)
+        work = WORK.format(net=settings["net_sha256"], repo=REPO, commit=settings["commit"], seed=a.seed,
+                           parts="\n".join(" ".join(map(str, p)) for p in todo))
+        try:
+            machine.rent(a.wait)
+            with interruptible():
+                label(machine, a.net, work, todo, a.out)
+        except Lost as e:
+            say(f"LOST A MACHINE: {e}. {had - len(todo)} parts came from it.")
+            lost += 1
+        finally:
+            stopped = machine.give_back()
+        if not stopped:
+            sys.exit(1)
+        if not todo:
+            return lost
+        in_vain = in_vain + 1 if len(todo) == had else 0
+        if in_vain == 2:
+            sys.exit("FAILED: two machines in a row were lost before a part was finished, so the fault may be ours. "
+                     "The same command carries on from the parts that are here.")
+        say(f"carrying on with another machine: {len(todo)} parts to go")
+
+
 def interrupted(number, _):
     for s in SIGNALS:
         signal.signal(s, signal.SIG_IGN)
@@ -299,39 +373,30 @@ def main():
     commit = subprocess.run(["git", "-C", ROOT, "rev-parse", "--verify", a.commit + "^{commit}"], capture_output=True, text=True)
     if commit.returncode:
         sys.exit(f"{a.commit} isn't a commit in {ROOT}")
-    settings = {"net_sha256": hashlib.sha256(a.net.read_bytes()).hexdigest(), "commit": commit.stdout.strip(), "seed": a.seed, "first_deal": a.first_deal,
-                "deals": a.deals, "part": a.part, "worlds": a.worlds, "held_out": a.held_out, "test_worlds": a.test_worlds}
+    settings = {"net_sha256": hashlib.sha256(a.net.read_bytes()).hexdigest(), "commit": commit.stdout.strip(),
+                "seed": a.seed, "first_deal": a.first_deal, "deals": a.deals, "part": a.part, "worlds": a.worlds,
+                "held_out": a.held_out, "test_worlds": a.test_worlds}
     check_folder(a.out, settings)
-    parts = all_parts(a)
+    parts, lost = all_parts(a), 0
     todo = [p for p in parts if not all((a.out / (p.name + end)).exists() for end in (FACTS, INPUT))]
     if todo:
         check_on_github(settings["commit"])
         a.out.mkdir(parents=True, exist_ok=True)
         (a.out / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
         say(f"{len(todo)} of {len(parts)} parts to label, with the labeller from {settings['commit'][:7]}")
-        work = WORK.format(net=settings["net_sha256"], repo=REPO, commit=settings["commit"], seed=a.seed,
-                           parts="\n".join(" ".join(map(str, p)) for p in todo))
         for s in SIGNALS:
             if s != signal.SIGHUP or signal.getsignal(s) != signal.SIG_IGN:     # nohup ignores it, and so do we
                 signal.signal(s, interrupted)
         signal.setitimer(signal.ITIMER_REAL, a.hours * 3600)
-        machine, stopped = Machine(a.colab, a.every), False
-        try:
-            machine.rent(a.wait)
-            label(machine, a.net, work, todo, a.out)
-        finally:
-            for s in SIGNALS:
-                signal.signal(s, signal.SIG_IGN)
-            stopped = machine.give_back()
-        if not stopped:
-            sys.exit(1)
+        lost = label_all(a, settings, list(todo))
     else:
         say("every part is already here, so no machine is needed")
     minutes = (time.monotonic() - began) / 60
     out, last = shlex.quote(str(a.out)), a.deals // a.part - 1
-    say(f"{len(parts)} parts, {sum(p.deals for p in parts)} deals, in {a.out}. Labelled {len(todo)} parts in {minutes:.1f} minutes.")
+    say(f"{len(parts)} parts, {sum(p.deals for p in parts)} deals, in {a.out}.")
     say("To check the files:\n  uv run --project trainer python tools/check_training_data.py "
         f"{out}/{{val,test}} {out}/train{{0..{last}}} --sample 500")
+    say(f"Labelled {len(todo)} parts in {minutes:.1f} minutes. Machines lost on the way: {lost}.")
 
 
 if __name__ == "__main__":
