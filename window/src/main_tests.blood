@@ -1,0 +1,53 @@
+namespace cardwindow
+
+/// `on` in the shape `Scene.input_with` takes.
+priv fn on_back(mut s: Table, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    move cmds
+}
+
+/// Presses and lets go of the left button at a point of the window.
+priv fn click(mut w: ui.Scene<Msg>, mut s: Table, x: f32, y: f32) {
+    w.input_with(mut s, .Down { x, y }, draw, on_back)
+    w.input_with(mut s, .Up { x, y }, draw, on_back)
+}
+
+/// Opens the window, clicks at a point measured from the card's top left corner, and says if that played it.
+priv fn plays(x: f32, y: f32) -> bool {
+    let s = Table {}
+    let w = ui.Scene.open<Msg>(64, 480.0, 480.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(r) = w.rect_of(ui.key("felt").child("hand")) else { assert false; return false }
+    assert r.w == CARD_W && r.h == CARD_H
+    click(mut w, mut s, r.x + x, r.y + y)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert (w.rect_of(ui.key("felt").child("hand")) is .None) == s.played
+    assert (w.rect_of(ui.key("felt").child("table")) is .Some(_)) == s.played
+    s.played
+}
+
+test "window: a click anywhere on the card plays it, and a click beside it doesn't" {
+    assert !plays(-20.0, CARD_H / 2.0)
+    assert !plays(CARD_W + 20.0, CARD_H / 2.0)
+    // On the writing in two corners and on the big suit, where a click must still reach the card.
+    assert plays(14.0, 16.0)
+    assert plays(CARD_W / 2.0, CARD_H / 2.0)
+    assert plays(CARD_W - 14.0, CARD_H - 16.0)
+}
+
+test "window: the big suit is in the middle of the card" {
+    let s = Table {}
+    let w = ui.Scene.open<Msg>(64, 480.0, 480.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let hand = ui.key("felt").child("hand")
+    let .Some(r) = w.rect_of(hand) else { assert false; return }
+    let .Some(p) = w.rect_of(hand.child("middle").child("pip")) else { assert false; return }
+    let off = p.x + p.w / 2.0 - (r.x + r.w / 2.0)
+    assert off > -1.0 && off < 1.0
+    let down = p.y + p.h / 2.0 - (r.y + r.h / 2.0)
+    assert down > -1.0 && down < 1.0
+}
