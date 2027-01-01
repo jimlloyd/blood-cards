@@ -81,6 +81,7 @@ We tried these, and they work:
 - **A box fills the width unless told otherwise.** A row inside a centred column has its children at the left unless it has `justify: .Center`.
 - **Suits** are text: ♣ ♦ ♠ ♥. They come out in the colour you give them: `0x1A1A1A` for black and `0xC8102E` for red.
 - **A table of names is a top-level `const`.** Inside a function, `const` isn't allowed, and returning a `str` from a local array is refused.
+- **Blood has no `as`.** `i.to_f32()` turns a `u64` into an `f32`, and `card.rank.to_u64()` makes a rank into an index.
 - **Repeated keys** are fine in different parents, and not in the same one.
 
 From `ui`, as `blood show` prints them, shortened. These are from Blood 0.0.26, Copyright (c) 2026 Anomaly, under the MIT licence.
@@ -276,5 +277,30 @@ test "table: only one card can be played, and Start again puts it back" {
     click(mut w, mut s, b.x + b.w / 2.0, b.y + b.h / 2.0)
     assert s.played is .None
     assert w.rect_of(hand_id(0)) is .Some(_)
+}
+
+test "table: the hand is the one the task names" {
+    let clubs: [u8; 3] = [4, 8, 12]
+    let diamonds: [u8; 4] = [3, 10, 13, 14]
+    let spades: [u8; 3] = [5, 12, 14]
+    let hearts: [u8; 3] = [2, 7, 11]
+    for i in 0u64..3 { assert HAND[i] == Card { suit: .Clubs, rank: clubs[i] } }
+    for i in 0u64..4 { assert HAND[3 + i] == Card { suit: .Diamonds, rank: diamonds[i] } }
+    for i in 0u64..3 { assert HAND[7 + i] == Card { suit: .Spades, rank: spades[i] } }
+    for i in 0u64..3 { assert HAND[10 + i] == Card { suit: .Hearts, rank: hearts[i] } }
+}
+
+test "table: the other cards stay where they were when one is played" {
+    let before = open(Table {})
+    let after = open(Table { played: .Some(HAND[1]) })
+    let rest: [u64; 12] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    for i in rest { assert near(rect(before, hand_id(i)).x, rect(after, hand_id(i)).x) }
+}
+
+test "table: the piles are even about the centre line" {
+    let w = open(Table {})
+    assert near(middle(rect(w, back_id(.North, 0))) + middle(rect(w, back_id(.North, BACKS - 1))), WINDOW_W)
+    assert near(middle(rect(w, hand_id(0))) + middle(rect(w, hand_id(12))), WINDOW_W)
+    assert near(middle(rect(w, back_id(.West, 0))) + middle(rect(w, back_id(.East, 0))), WINDOW_W)
 }
 ```
