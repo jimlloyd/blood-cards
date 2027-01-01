@@ -33,6 +33,9 @@ priv struct CliOpts {
     contest: ContestKind = .Swapped
     candidate: Option<cards.contest.Player> = .None
     baseline: Option<cards.contest.Player> = .None
+    pass_dir: cards.hearts.PassDirection = .Hold
+    candidate_pass: cards.contest.Passer = .Heuristic
+    baseline_pass: cards.contest.Passer = .Heuristic
     /// The net files the players and the playout name, in order: `.Net { id }` has number `id`.
     net_files: Vec<str> = []
     out_prefix: Option<str> = .None
@@ -74,6 +77,9 @@ priv fn usage_text() -> str {
       --candidate P                  Candidate player: heuristic, random, lowest, noisy:N, simulating:N (N >= 1),
                                      or net:N:FILE: a trained net with N simulated hands a card (0 for none)
       --baseline P                   Baseline player: the same choices
+      --pass-dir D                   Passing in --mode contest: hold (default, no passing), left, right or across
+      --candidate-pass W             How the candidate picks its three cards: heuristic (default), highest or random
+      --baseline-pass W              How the baseline picks its three cards: the same choices
       --out PREFIX                   Output prefix for --mode data (writes PREFIX.facts/input.safetensors)
       --trials N                     Number of hands/matches/deals to simulate (default: 10000)
       --first-deal K                 First deal number for --mode data (default: 0)
@@ -147,6 +153,54 @@ priv fn format_player(p: cards.contest.Player, net_files: [str]) -> str {
     }
 }
 
+priv fn parse_passer(s: str) -> cards.contest.Passer fails { CliError } {
+    if s == "heuristic" {
+        return .Heuristic
+    }
+    if s == "highest" {
+        return .Highest
+    }
+    if s == "random" {
+        return .Random
+    }
+    fail CliError { msg: "invalid passer '$s' (expected heuristic, highest or random)" }
+}
+
+priv fn format_passer(p: cards.contest.Passer) -> str {
+    match p {
+        .Heuristic => "heuristic"
+        .Highest => "highest"
+        .Random => "random"
+    }
+}
+
+priv fn parse_pass_dir(s: str) -> cards.hearts.PassDirection fails { CliError } {
+    if s == "hold" {
+        return .Hold
+    }
+    if s == "left" {
+        return .Left
+    }
+    if s == "right" {
+        return .Right
+    }
+    if s == "across" {
+        return .Across
+    }
+    fail CliError { msg: "invalid --pass-dir '$s' (expected hold, left, right or across)" }
+}
+
+/// What a contest's header says of the passing: nothing when nobody passes.
+priv fn format_passing(cfg: cards.contest.ContestConfig) -> str {
+    let dir = match cfg.pass_dir {
+        .Hold => return ""
+        .Left => "left"
+        .Right => "right"
+        .Across => "across"
+    }
+    " | pass=${dir}, candidate ${format_passer(cfg.candidate_pass)} vs baseline ${format_passer(cfg.baseline_pass)}"
+}
+
 priv fn format_edge(e: cards.contest.Edge) -> str {
     let mean: f64 = e.mean()
     let err: f64 = e.std_error()
@@ -201,6 +255,12 @@ priv fn parse_args(args: Vec<str>) -> CliOpts fails { CliError } {
             opts.candidate = .Some(parse_player(val, mut opts.net_files)?)
         } else if a == "--baseline" {
             opts.baseline = .Some(parse_player(val, mut opts.net_files)?)
+        } else if a == "--pass-dir" {
+            opts.pass_dir = parse_pass_dir(val)?
+        } else if a == "--candidate-pass" {
+            opts.candidate_pass = parse_passer(val)?
+        } else if a == "--baseline-pass" {
+            opts.baseline_pass = parse_passer(val)?
         } else if a == "--out" {
             if val.len() == 0 {
                 fail CliError { msg: "invalid --out (must not be empty)" }
@@ -343,12 +403,11 @@ priv fn run_contest(
     candidate: cards.contest.Player,
     baseline: cards.contest.Player,
     net_files: [str],
-    deals: u64,
-    seed: u64,
+    cfg: cards.contest.ContestConfig,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let nets = load_nets(net_files) ?? return 1
     let rules = cards.hearts.HeartsRules.standard()
-    let cfg = cards.contest.ContestConfig { deals, seed }
+    let passing = format_passing(cfg)
     let cand_name = format_player(candidate, net_files)
     let base_name = format_player(baseline, net_files)
     let t0 = std.perf.now_ns()
@@ -357,7 +416,7 @@ priv fn run_contest(
         .Swapped => {
             let res = cards.contest.swapped_pair(candidate, baseline, nets, cfg, rules)
             let elapsed_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
-            let header = "Hearts contest (swapped) | candidate=${cand_name} vs baseline=${base_name} | deals=${res.edge.deals} | seed=${seed}\n"
+            let header = "Hearts contest (swapped) | candidate=${cand_name} vs baseline=${base_name} | deals=${res.edge.deals} | seed=${cfg.seed}${passing}\n"
             let edge_str = format_edge(res.edge)
             std.sys.Stdio.write_out(header)?
             std.sys.Stdio.write_out("Positive edge means candidate is better (points/hand).\n")?
@@ -379,7 +438,7 @@ priv fn run_contest(
         .BothWays => {
             let res = cards.contest.both_ways(candidate, baseline, nets, cfg, rules)
             let elapsed_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
-            let header = "Hearts contest (both-ways) | candidate=${cand_name} vs baseline=${base_name} | deals=${res.overall.deals} | seed=${seed}\n"
+            let header = "Hearts contest (both-ways) | candidate=${cand_name} vs baseline=${base_name} | deals=${res.overall.deals} | seed=${cfg.seed}${passing}\n"
             let alone_str = format_edge(res.alone)
             let crowd_str = format_edge(res.crowd)
             let overall_str = format_edge(res.overall)
@@ -453,7 +512,14 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
     if opts.mode == .Contest {
         if opts.candidate is .Some(cand) {
             if opts.baseline is .Some(base) {
-                return run_contest(opts.contest, cand, base, opts.net_files, opts.trials, opts.seed)?
+                let cfg = cards.contest.ContestConfig {
+                    deals: opts.trials,
+                    seed: opts.seed,
+                    pass_dir: opts.pass_dir,
+                    candidate_pass: opts.candidate_pass,
+                    baseline_pass: opts.baseline_pass,
+                }
+                return run_contest(opts.contest, cand, base, opts.net_files, cfg)?
             }
         }
         std.sys.Stdio.eprintln("cards: missing --candidate or --baseline for --mode contest")
