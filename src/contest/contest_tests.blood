@@ -11,12 +11,12 @@ test "contest: two copies of one player come out exactly even" {
         let rules = cards.hearts.HeartsRules.standard()
         let cfg = ContestConfig { deals: 300, seed: 11 }
         for p in PLAYERS {
-            let pair = swapped_pair(p, p, cfg, rules)
+            let pair = swapped_pair(p, p, [], cfg, rules)
             assert pair.edge.deals == 300
             assert pair.edge.sum == 0
             assert pair.wins.sum == 600
             assert (pair.elo() ?? 1.0) == 0.0
-            let both = both_ways(p, p, cfg, rules)
+            let both = both_ways(p, p, [], cfg, rules)
             assert both.alone.deals == 300 && both.crowd.deals == 300 && both.overall.deals == 300
             assert both.alone.sum == 0
             assert both.crowd.sum == 0
@@ -29,13 +29,13 @@ test "contest: trading candidate and baseline turns the edge round" {
     provide { std.tasks.PoolTasks } {
         let rules = cards.hearts.HeartsRules.standard()
         let cfg = ContestConfig { deals: 300, seed: 12 }
-        let a = swapped_pair(.Noisy { one_in: 3 }, .Heuristic, cfg, rules)
-        let b = swapped_pair(.Heuristic, .Noisy { one_in: 3 }, cfg, rules)
+        let a = swapped_pair(.Noisy { one_in: 3 }, .Heuristic, [], cfg, rules)
+        let b = swapped_pair(.Heuristic, .Noisy { one_in: 3 }, [], cfg, rules)
         assert a.edge.sum == -b.edge.sum
         assert a.edge.sum_sq == b.edge.sum_sq
         assert a.wins.sum + b.wins.sum == 1200
-        let c = both_ways(.Noisy { one_in: 3 }, .Heuristic, cfg, rules)
-        let d = both_ways(.Heuristic, .Noisy { one_in: 3 }, cfg, rules)
+        let c = both_ways(.Noisy { one_in: 3 }, .Heuristic, [], cfg, rules)
+        let d = both_ways(.Heuristic, .Noisy { one_in: 3 }, [], cfg, rules)
         assert c.alone.sum == -d.crowd.sum
         assert c.crowd.sum == -d.alone.sum
         assert c.overall.sum == -d.overall.sum
@@ -45,13 +45,13 @@ test "contest: trading candidate and baseline turns the edge round" {
 test "contest: the threads don't change the result, and more deals only add to it" {
     let rules = cards.hearts.HeartsRules.standard()
     let cfg = ContestConfig { deals: 1000, seed: 13 }
-    let one = provide { std.tasks.Tasks.Deterministic } { swapped_pair(.Lowest, .Random, cfg, rules) }
-    let many = provide { std.tasks.PoolTasks } { swapped_pair(.Lowest, .Random, cfg, rules) }
+    let one = provide { std.tasks.Tasks.Deterministic } { swapped_pair(.Lowest, .Random, [], cfg, rules) }
+    let many = provide { std.tasks.PoolTasks } { swapped_pair(.Lowest, .Random, [], cfg, rules) }
     assert one == many
     let sum: i64 = 0
     provide { std.tasks.PoolTasks } {
         for k in 0..20u64 {
-            let part = swapped_pair(.Lowest, .Random, ContestConfig { deals: 50, seed: 13, first_deal: k * 50 }, rules)
+            let part = swapped_pair(.Lowest, .Random, [], ContestConfig { deals: 50, seed: 13, first_deal: k * 50 }, rules)
             sum += part.edge.sum
         }
     }
@@ -62,12 +62,12 @@ test "contest: the edges match the ones measured on 30 December" {
     provide { std.tasks.PoolTasks } {
         let rules = cards.hearts.HeartsRules.standard()
         let cfg = ContestConfig { deals: 4000, seed: 14 }
-        let small = swapped_pair(.Noisy { one_in: 10 }, .Heuristic, cfg, rules)
+        let small = swapped_pair(.Noisy { one_in: 10 }, .Heuristic, [], cfg, rules)
         assert near(small.edge.mean(), -0.466, 5.0 * small.edge.std_error())
         assert near(small.edge.std_error(), 0.055, 0.008)
-        let big = swapped_pair(.Lowest, .Heuristic, cfg, rules)
+        let big = swapped_pair(.Lowest, .Heuristic, [], cfg, rules)
         assert near(big.edge.mean(), -3.999, 5.0 * big.edge.std_error())
-        let ways = both_ways(.Noisy { one_in: 3 }, .Heuristic, cfg, rules)
+        let ways = both_ways(.Noisy { one_in: 3 }, .Heuristic, [], cfg, rules)
         assert near(ways.alone.mean(), -1.615, 5.0 * ways.alone.std_error())
         assert near(ways.overall.mean(), -1.565, 5.0 * ways.overall.std_error())
     }

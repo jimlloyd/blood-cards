@@ -1,0 +1,32 @@
+namespace cards.cli
+
+priv fn player_refusal(s: str) -> str {
+    let files: Vec<str> = []
+    let _ = parse_player(s, mut files) catch { CliError { msg } => return msg }
+    ""
+}
+
+test "players: a net is its number of hands and its file, and each file gets the next number" {
+    let files: Vec<str> = []
+    assert parse_player("net:0:a.safetensors", mut files)? == .Net { id: 0, worlds: 0 }
+    assert parse_player("heuristic", mut files)? == .Heuristic
+    let second = parse_player("net:40:/d/b:c.safetensors", mut files)?
+    assert second == .Net { id: 1, worlds: 40 }
+    assert files == ["a.safetensors", "/d/b:c.safetensors"]
+    assert format_player(second, files) == "net:40:/d/b:c.safetensors"
+}
+
+test "players: the candidate's and the baseline's nets both reach the contest" {
+    let opts = parse_args(["--mode", "contest", "--candidate", "net:3:a", "--baseline", "net:0:b"])?
+    assert opts.candidate == .Some(.Net { id: 0, worlds: 3 })
+    assert opts.baseline == .Some(.Net { id: 1, worlds: 0 })
+    assert opts.net_files == ["a", "b"]
+}
+
+test "players: a net that can't be read is named" {
+    for s in ["net:", "net:5", "net:5:", "net::a", "net:x:a", "net:-1:a"] {
+        assert player_refusal(s).contains("net:N:FILE") && player_refusal(s).contains(s)
+    }
+    assert player_refusal("net:18446744073709551616:a").contains("overflow")
+    assert player_refusal("nets").contains("net:N:FILE")
+}

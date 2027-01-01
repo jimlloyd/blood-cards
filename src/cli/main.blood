@@ -33,6 +33,8 @@ priv struct CliOpts {
     contest: ContestKind = .Swapped
     candidate: Option<cards.contest.Player> = .None
     baseline: Option<cards.contest.Player> = .None
+    /// The net files the players name, in order: player `.Net { id }` has number `id`.
+    net_files: Vec<str> = []
     out_prefix: Option<str> = .None
     trials: u64 = 10_000
     first_deal: u64 = 0
@@ -69,8 +71,9 @@ priv fn usage_text() -> str {
       --game hearts|spades           Game to simulate (default: hearts)
       --mode hand|match|contest|data Single hands, full matches, Hearts contest, or training data (default: hand)
       --contest swapped|both-ways    Contest format for --mode contest (default: swapped)
-      --candidate P                  Candidate player: heuristic, random, lowest, noisy:N, simulating:N (N >= 1)
-      --baseline P                   Baseline player: heuristic, random, lowest, noisy:N, simulating:N (N >= 1)
+      --candidate P                  Candidate player: heuristic, random, lowest, noisy:N, simulating:N (N >= 1),
+                                     or net:N:FILE: a trained net with N simulated hands a card (0 for none)
+      --baseline P                   Baseline player: the same choices
       --out PREFIX                   Output prefix for --mode data (writes PREFIX.facts/input.safetensors)
       --trials N                     Number of hands/matches/deals to simulate (default: 10000)
       --first-deal K                 First deal number for --mode data (default: 0)
@@ -97,7 +100,8 @@ priv fn parse_positive_param(s: str, name: str, raw: str) -> u64 fails { CliErro
     n
 }
 
-priv fn parse_player(s: str) -> cards.contest.Player fails { CliError } {
+/// Reads a player's name. A net's file goes on the end of `net_files`.
+priv fn parse_player(s: str, mut net_files: Vec<str>) -> cards.contest.Player fails { CliError } {
     if s == "heuristic" {
         return .Heuristic
     }
@@ -106,6 +110,18 @@ priv fn parse_player(s: str) -> cards.contest.Player fails { CliError } {
     }
     if s == "lowest" {
         return .Lowest
+    }
+    if s.starts_with("net:") {
+        let rest = s[4..s.len()]
+        let bad = "invalid player '$s' (expected net:N:FILE with N >= 0)"
+        let colon = rest.find(":") ?? fail CliError { msg: bad }
+        let worlds = std.num.parse_u64(rest[0..colon]) catch {
+            std.Malformed { .. } => fail CliError { msg: bad }
+            std.Overflow { .. } => fail CliError { msg: "player parameter overflow '$s'" }
+        }
+        if colon + 1 == rest.len() { fail CliError { msg: bad } }
+        net_files.push(rest[colon + 1..rest.len()].clone())
+        return .Net { id: net_files.len() - 1, worlds }
     }
     let parts = s.split(":")
     if parts.len() == 2 && parts[0] == "noisy" {
@@ -116,16 +132,17 @@ priv fn parse_player(s: str) -> cards.contest.Player fails { CliError } {
         let n = parse_positive_param(s, "simulating", parts[1])?
         return .Simulating { worlds: n }
     }
-    fail CliError { msg: "invalid player '$s' (expected heuristic, random, lowest, noisy:N, or simulating:N)" }
+    fail CliError { msg: "invalid player '$s' (expected heuristic, random, lowest, noisy:N, simulating:N, or net:N:FILE)" }
 }
 
-priv fn format_player(p: cards.contest.Player) -> str {
+priv fn format_player(p: cards.contest.Player, net_files: [str]) -> str {
     match p {
         .Heuristic => "heuristic"
         .Random => "random"
         .Lowest => "lowest"
         .Noisy { one_in } => "noisy:${one_in}"
         .Simulating { worlds } => "simulating:${worlds}"
+        .Net { id, worlds } => "net:${worlds}:${net_files[id]}"
     }
 }
 
@@ -180,9 +197,9 @@ priv fn parse_args(args: Vec<str>) -> CliOpts fails { CliError } {
                 fail CliError { msg: "invalid --contest '$val' (expected swapped or both-ways)" }
             }
         } else if a == "--candidate" {
-            opts.candidate = .Some(parse_player(val)?)
+            opts.candidate = .Some(parse_player(val, mut opts.net_files)?)
         } else if a == "--baseline" {
-            opts.baseline = .Some(parse_player(val)?)
+            opts.baseline = .Some(parse_player(val, mut opts.net_files)?)
         } else if a == "--out" {
             if val.len() == 0 {
                 fail CliError { msg: "invalid --out (must not be empty)" }
@@ -299,18 +316,36 @@ priv fn run_contest(
     contest: ContestKind,
     candidate: cards.contest.Player,
     baseline: cards.contest.Player,
+    net_files: [str],
     deals: u64,
     seed: u64,
-) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let nets: Vec<cards.net.Net> = []
+    for path in net_files {
+        let file = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind, .. } => {
+                let why = kind.message()
+                std.sys.Stdio.eprintln("cards: can't read $path: $why")
+                return 1
+            }
+        }
+        let net = cards.net.Net.load(file) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("cards: $path isn't a net this can play (plain or window12x2, five outputs a card)")
+                return 1
+            }
+        }
+        nets.push(net)
+    }
     let rules = cards.hearts.HeartsRules.standard()
     let cfg = cards.contest.ContestConfig { deals, seed }
-    let cand_name = format_player(candidate)
-    let base_name = format_player(baseline)
+    let cand_name = format_player(candidate, net_files)
+    let base_name = format_player(baseline, net_files)
     let t0 = std.perf.now_ns()
 
     match contest {
         .Swapped => {
-            let res = cards.contest.swapped_pair(candidate, baseline, cfg, rules)
+            let res = cards.contest.swapped_pair(candidate, baseline, nets, cfg, rules)
             let elapsed_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
             let header = "Hearts contest (swapped) | candidate=${cand_name} vs baseline=${base_name} | deals=${res.edge.deals} | seed=${seed}\n"
             let edge_str = format_edge(res.edge)
@@ -332,7 +367,7 @@ priv fn run_contest(
             std.sys.Stdio.write_out("Elapsed: ${elapsed_ms} ms\n")?
         }
         .BothWays => {
-            let res = cards.contest.both_ways(candidate, baseline, cfg, rules)
+            let res = cards.contest.both_ways(candidate, baseline, nets, cfg, rules)
             let elapsed_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
             let header = "Hearts contest (both-ways) | candidate=${cand_name} vs baseline=${base_name} | deals=${res.overall.deals} | seed=${seed}\n"
             let alone_str = format_edge(res.alone)
@@ -406,7 +441,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
     if opts.mode == .Contest {
         if opts.candidate is .Some(cand) {
             if opts.baseline is .Some(base) {
-                return run_contest(opts.contest, cand, base, opts.trials, opts.seed)?
+                return run_contest(opts.contest, cand, base, opts.net_files, opts.trials, opts.seed)?
             }
         }
         std.sys.Stdio.eprintln("cards: missing --candidate or --baseline for --mode contest")

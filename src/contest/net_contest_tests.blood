@@ -1,0 +1,74 @@
+namespace cards.contest
+
+/// A `plain` net that always plays its highest rank, or its lowest: every weight is 0 but the cards' own numbers.
+priv fn wishing(for_high: bool) -> cards.net.Net fails { std.Malformed } {
+    let data = std.bytes.Bytes.new()
+    let head = "{"
+    let at: u64 = 0
+    for (name, shape, n) in [
+        ("net.0.weight", "[1,525]", 525u64), ("net.0.bias", "[1]", 1), ("net.2.weight", "[1,1]", 1), ("net.2.bias", "[1]", 1),
+        ("net.4.weight", "[260,1]", 260), ("net.4.bias", "[260]", 260),
+    ] {
+        if at > 0 { head.push(",") }
+        head.push("\"$name\":{\"dtype\":\"F32\",\"shape\":$shape,\"data_offsets\":[$at,${at + 4 * n}]}")
+        at += 4 * n
+        for i in 0..n {
+            let rank = (i / 5 % 13).to_f64() / 13.0
+            let v = if name != "net.4.bias" || i % 5 != 0 { 0.0 } else if for_high { -rank } else { rank }
+            data.push_u32_le(v.to_f32().to_bits())
+        }
+    }
+    head.push("}")
+    let file = std.bytes.Bytes.new()
+    file.push_u64_le(head.len())
+    file.push_str(head)
+    file.push_bytes(data)
+    cards.net.Net.load(file.view_of())?
+}
+
+test "contest: a net player is the net with its number, looking ahead as far as it says" {
+    let nets = [wishing(true)?, wishing(false)?]
+    let apart: u64 = 0
+    for seed in 0..30u64 {
+        let deal = cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(seed))
+        let st = cards.hearts.HeartsState.single_hand(deal, cards.hearts.HeartsRules.standard())
+        st.apply_play_legal(cards.core.TWO_OF_CLUBS)
+        let view = st.observation(st.current_seat())
+        let legal = st.legal_moves()
+        for id in 0..2u64 {
+            for worlds in [0u64, 1, 3] {
+                let player: Player = .Net { id, worlds }
+                let want = nets[id].look_choose(view, legal, worlds, mut cards.rng.Xoshiro256.from_seed(seed))
+                assert player.choose(nets, view, legal, mut cards.rng.Xoshiro256.from_seed(seed)) == want
+            }
+        }
+        let high: Player = .Net { id: 0, worlds: 0 }
+        let low: Player = .Net { id: 1, worlds: 0 }
+        let rng = cards.rng.Xoshiro256.from_seed(seed)
+        if high.choose(nets, view, legal, mut rng) != low.choose(nets, view, legal, mut rng) { apart += 1 }
+    }
+    assert apart > 15
+}
+
+test "contest: both formats hand every player the nets" {
+    let rules = cards.hearts.HeartsRules.standard()
+    let nets = [wishing(true)?, wishing(false)?]
+    let cfg = ContestConfig { deals: 200, seed: 31 }
+    let high: Player = .Net { id: 0, worlds: 0 }
+    let low: Player = .Net { id: 1, worlds: 0 }
+    let one = provide { std.tasks.Tasks.Deterministic } { swapped_pair(high, low, nets, cfg, rules) }
+    let many = provide { std.tasks.PoolTasks } { swapped_pair(high, low, nets, cfg, rules) }
+    assert one == many
+    // Shedding high cards early takes fewer points than keeping them for the end.
+    assert many.edge.mean() > 4.0 * many.edge.std_error()
+    let turned = provide { std.tasks.PoolTasks } { swapped_pair(low, high, nets, cfg, rules) }
+    assert turned.edge.mean() == -many.edge.mean()
+    let even = provide { std.tasks.PoolTasks } { swapped_pair(low, low, nets, cfg, rules) }
+    assert even.edge.sum == 0
+    // One against three, and three against one: swapping the sides turns each into the other.
+    let few = ContestConfig { deals: 60, seed: 32 }
+    let a = provide { std.tasks.PoolTasks } { both_ways(high, low, nets, few, rules) }
+    let b = provide { std.tasks.PoolTasks } { both_ways(low, high, nets, few, rules) }
+    assert a.alone.sum == -b.crowd.sum && a.crowd.sum == -b.alone.sum
+    assert a.alone.sum != 0 && a.crowd.sum != 0
+}

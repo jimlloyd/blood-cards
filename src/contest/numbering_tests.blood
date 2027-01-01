@@ -20,7 +20,7 @@ test "contest: a deal comes from its number, and a seat's luck from the seat and
         let rng = cards.rng.Xoshiro256.from_stream(SEED, k)
         let deal = cards.deal.Deal4.random_fast(mut rng)
         let chance_seed = rng.next_u64()
-        assert play_hand(deal, [.Random; 4], chance_seed, rules) == random_hand(deal, chance_seed, rules)
+        assert play_hand(deal, [.Random; 4], [], chance_seed, rules) == random_hand(deal, chance_seed, rules)
 
         let mate = k % 3 + 1
         let first: [Player; 4] = [.Lowest; 4]
@@ -29,14 +29,14 @@ test "contest: a deal comes from its number, and a seat's luck from the seat and
         let second: [Player; 4] = [.Random; 4]
         second[0] = .Lowest
         second[mate] = .Lowest
-        let a = play_hand(deal, first, chance_seed, rules)
-        let b = play_hand(deal, second, chance_seed, rules)
+        let a = play_hand(deal, first, [], chance_seed, rules)
+        let b = play_hand(deal, second, [], chance_seed, rules)
         for seat in 0..4u64 {
             let gap = (a[seat] - b[seat]).to_i64()
             sum += if seat == 0 || seat == mate { -gap } else { gap }
         }
     }
     let cfg = ContestConfig { deals: 30, seed: SEED, first_deal: 5 }
-    let pair = provide { std.tasks.PoolTasks } { swapped_pair(.Random, .Lowest, cfg, rules) }
+    let pair = provide { std.tasks.PoolTasks } { swapped_pair(.Random, .Lowest, [], cfg, rules) }
     assert pair.edge.sum == sum
 }

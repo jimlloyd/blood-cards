@@ -1,0 +1,110 @@
+namespace cards.net
+
+/// Where a hand stands, what the cards already taken settle, in place of the guess `o`.
+priv fn settled(o: Outcome, game: cards.hearts.HeartsState, me: cards.core.Seat) -> Outcome {
+    let m = me.index()
+    let mine = game.taken_by[m].suit_len(.Hearts).to_f64()
+    let gone: f64 = 0.0
+    let others_with_points: u64 = 0
+    let out = o
+    for s in 0..4u64 {
+        if s == m { continue }
+        gone += game.taken_by[s].suit_len(.Hearts).to_f64()
+        if game.points_taken[s] > 0 { others_with_points += 1 }
+        if game.taken_by[s].contains(cards.core.QUEEN_OF_SPADES) { out.queen = 0.0 }
+    }
+    if game.taken_by[m].contains(cards.core.QUEEN_OF_SPADES) { out.queen = 1.0 }
+    if out.hearts < mine { out.hearts = mine }
+    if out.hearts > 13.0 - gone { out.hearts = 13.0 - gone }
+    if others_with_points > 0 { out.my_moon = 0.0 }
+    if game.points_taken[m] > 0 || others_with_points > 1 { out.other_moon = 0.0 }
+    for s in 0..4u64 {
+        if game.points_taken[s] == 26 { if s == m { out.my_moon = 1.0 } else { out.other_moon = 1.0 } }
+    }
+    out
+}
+
+/// What `card`, just played by `me` in `start`, leads to. The net plays every seat until I next have a choice, and its
+/// numbers for the card it would play there stand for the rest of the hand, except where the cards already taken settle
+/// them. A hand that ends first is counted as it ended.
+priv fn follow(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat, card: cards.core.Card) -> Outcome {
+    let game = start.clone()
+    let guess = Outcome {}
+    while game.phase == .Playing {
+        let seat = game.current_seat()
+        let legal = game.legal_moves()
+        let next = legal.lowest() ?? cards.core.TWO_OF_CLUBS
+        if legal.len() >= 2 {
+            let view = game.observation(seat)
+            if seat == me {
+                let all = net.outcomes(cards.data.net_input(view, legal), legal)
+                guess = all[best_row(all, legal.len().to_u64())]
+                break
+            }
+            next = net.choose(view, legal)
+        }
+        game.apply_play_legal(next)
+    }
+    guess.trick = if game.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 }
+    settled(guess, game, me)
+}
+
+/// What each legal card leads to, lowest first, averaged over `worlds` arrangements of the hidden cards, or over every
+/// arrangement once if there are no more than that. Each card meets the same arrangements. Rows past the last legal card
+/// are left at 0, and so is everything when there is nothing to look at.
+///
+/// For the standard rules, which the net learned.
+pub fn Net.look_ahead(
+    net: Net,
+    view: cards.hearts.HeartsView,
+    legal: cards.core.CardSet,
+    worlds: u64,
+    mut rng: cards.rng.Xoshiro256,
+) -> [Outcome; 13] {
+    let sum: [Outcome; 13] = [Outcome {}; 13]
+    let space = view.undetermined_space()
+    let count = space.count_u64()
+    let every = count <= worlds
+    let n = if every { count } else { worlds }
+    if n == 0 { return sum }
+    for id in 0..n {
+        let hands = if every {
+            space.unrank_u64_unchecked(id)
+        } else {
+            let (h, _) = space.sample(mut rng)
+            h
+        }
+        let world = view.world(hands, mut rng)
+        let scan = legal
+        for row in 0..13u64 {
+            let card = scan.pop_lowest() ?? break
+            let game = world.clone()
+            game.apply_play_legal(card)
+            let o = follow(net, game, view.seat, card)
+            sum[row].hearts += o.hearts
+            sum[row].queen += o.queen
+            sum[row].trick += o.trick
+            sum[row].my_moon += o.my_moon
+            sum[row].other_moon += o.other_moon
+        }
+    }
+    let k = n.to_f64()
+    for row in 0..13u64 {
+        let s = sum[row]
+        sum[row] = Outcome { hearts: s.hearts / k, queen: s.queen / k, trick: s.trick / k, my_moon: s.my_moon / k, other_moon: s.other_moon / k }
+    }
+    sum
+}
+
+/// The legal card with the highest edge after looking ahead through `worlds` arrangements, the lowest card on a tie. With
+/// `worlds` at 0 it's `Net.choose`.
+pub fn Net.look_choose(
+    net: Net,
+    view: cards.hearts.HeartsView,
+    legal: cards.core.CardSet,
+    worlds: u64,
+    mut rng: cards.rng.Xoshiro256,
+) -> cards.core.Card {
+    if worlds == 0 || legal.len() < 2 { return net.choose(view, legal) }
+    card_at(legal, best_row(net.look_ahead(view, legal, worlds, mut rng), legal.len().to_u64()))
+}

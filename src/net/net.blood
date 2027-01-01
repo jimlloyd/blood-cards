@@ -157,19 +157,24 @@ pub fn Net.outcomes(net: Net, x: [u8; 525], legal: cards.core.CardSet) -> [Outco
     out
 }
 
+/// Averages that should be level can differ in their last digits, and that must not choose the card.
+priv const TIE: f64 = 1e-9
+
+/// The row with the highest edge among the first `rows`, the lowest on a tie.
+pub fn best_row(all: [Outcome; 13], rows: u64) -> u64 {
+    let best: u64 = 0
+    for row in 1..rows { if all[row].edge() > all[best].edge() + TIE { best = row } }
+    best
+}
+
+/// The card in row `row` of `legal`, lowest first.
+pub fn card_at(legal: cards.core.CardSet, row: u64) -> cards.core.Card {
+    legal.nth_card(row.to_u8()) ?? cards.core.TWO_OF_CLUBS
+}
+
 /// The legal card with the highest edge by the net, the lowest card on a tie.
 pub fn Net.choose(net: Net, view: cards.hearts.HeartsView, legal: cards.core.CardSet) -> cards.core.Card {
-    let scan = legal
-    let best = scan.pop_lowest() ?? cards.core.TWO_OF_CLUBS
-    if scan.is_empty() { return best }
-    let all = net.outcomes(cards.data.net_input(view, legal), legal)
-    let top = all[0].edge()
-    for row in 1..13u64 {
-        let card = scan.pop_lowest() ?? break
-        if all[row].edge() > top {
-            top = all[row].edge()
-            best = card
-        }
-    }
-    best
+    let rows = legal.len().to_u64()
+    if rows < 2 { return legal.lowest() ?? cards.core.TWO_OF_CLUBS }
+    card_at(legal, best_row(net.outcomes(cards.data.net_input(view, legal), legal), rows))
 }
