@@ -79,9 +79,12 @@ pub struct PassCare {
     pub voids: bool = false
     /// Hearts below the eight are no more urgent to pass than other cards of their rank.
     pub hearts: bool = false
+    /// Keep every card of a suit with six or more, the high spades too.
+    pub long: bool = false
 }
 
 priv const SPADES_TO_KEEP: u8 = 5
+priv const LONG_SUIT: u8 = 6
 
 /// The cards of clubs or diamonds to pass so that the suit is empty, using at most `room` passes, or an empty set. If both
 /// suits fit, it's the one with the higher top card, then the longer one, then clubs.
@@ -108,10 +111,17 @@ pub fn careful_pass(hand: cards.core.CardSet, care: PassCare) -> cards.core.Card
     let many = hand.suit_len(.Spades) >= SPADES_TO_KEEP
     let keep_queen = care.queen && many && hand.contains(cards.core.QUEEN_OF_SPADES)
     let kept = cards.core.CardSet.empty()
+    if care.long {
+        for suit in [cards.core.Suit.Clubs, .Diamonds, .Spades, .Hearts] {
+            if hand.suit_len(suit) >= LONG_SUIT {
+                kept = kept.union(hand.cards_of_suit(suit))
+            }
+        }
+    }
     let must_go = cards.core.CardSet.empty()
     let spades = hand.cards_of_suit(.Spades)
     while spades.pop_lowest() is .Some(c) {
-        let keep = if c.rank() > .Queen { care.tops && many } else { keep_queen }
+        let keep = kept.contains(c) || (if c.rank() > .Queen { care.tops && many } else { keep_queen })
         if keep {
             kept.insert(c)
         } else if c.rank() >= .Queen {
@@ -130,7 +140,7 @@ pub fn careful_pass(hand: cards.core.CardSet, care: PassCare) -> cards.core.Card
 
     while chosen.len() < 3 {
         let pool = hand.difference(chosen).difference(kept)
-        // A hand that is nearly all spades has to pass some of those it would keep.
+        // A hand that is nearly all long suits has to pass some of those it would keep.
         let scan = if pool.is_empty() { hand.difference(chosen) } else { pool }
         let best_card = cards.core.TWO_OF_CLUBS
         let best_score: u8 = 0

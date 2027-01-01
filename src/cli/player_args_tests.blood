@@ -59,7 +59,7 @@ test "players: a careful passer is named with what it takes care of" {
     assert some == .Careful { care: cards.hearts.PassCare { queen: true, voids: true } }
     assert format_passer(some) == "careful+queen+voids"
     assert parse_passer("careful")? == .Careful { care: cards.hearts.PassCare {} }
-    let all = "careful+queen+tops+voids+hearts"
+    let all = "careful+queen+tops+voids+hearts+long"
     assert format_passer(parse_passer(all)?) == all
     for s in ["careful+", "careful+luck", "queen", "heuristic+queen"] {
         let why = ""

@@ -25,8 +25,8 @@ test "careful pass: with no care it is the heuristic pass" {
 
 test "careful pass: always three cards of the hand, whatever the care" {
     let all_spades = hand("S:AKQJT98765432")
-    for n in 0..16u64 {
-        let care = PassCare { queen: n % 2 == 1, tops: n / 2 % 2 == 1, voids: n / 4 % 2 == 1, hearts: n / 8 == 1 }
+    for n in 0..32u64 {
+        let care = PassCare { queen: n % 2 == 1, tops: n / 2 % 2 == 1, voids: n / 4 % 2 == 1, hearts: n / 8 % 2 == 1, long: n / 16 == 1 }
         assert careful_pass(all_spades, care).len() == 3
         assert careful_pass(hand("S:AKQJT98765 C:32"), care).len() == 3
         for k in 0..200u64 {
@@ -67,4 +67,14 @@ test "careful pass: a suit is emptied only if the passes left can do it" {
 test "careful pass: low hearts wait their turn, and the eight doesn't" {
     let care = PassCare { hearts: true }
     assert careful_pass(hand("S:5432 H:8763 C:AKQ D:42"), care) == hand("H:8 C:AK")
+}
+
+test "careful pass: a suit of six is kept whole, and a suit of five isn't" {
+    let care = PassCare { long: true }
+    assert careful_pass(hand("S:54 H:A98432 C:AKQ D:32"), care) == hand("C:AKQ")
+    assert careful_pass(hand("S:54 H:A9843 C:AKQ D:432"), care) == hand("H:A98")
+    assert careful_pass(hand("S:54 H:32 C:AKQJT9 D:K32"), care) == hand("H:32 D:K")
+    assert careful_pass(hand("S:AKQ432 H:93 C:AKQ D:32"), care) == hand("H:93 C:A")
+    // Two suits of six leave one other card, so the other two come from the long suits.
+    assert careful_pass(hand("H:765432 C:765432 D:A"), care) == hand("D:A H:76")
 }
