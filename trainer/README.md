@@ -32,7 +32,7 @@ WANDB_PROJECT=NAME uv run --project trainer --extra wandb python -m trainer.watc
 
 It prints a line for each part and logs it to Weights & Biases: decisions, deals, seconds since the part before it, and averages that would show bad labels early. `points`, `queen`, `win`, `my_moon` and `other_moon` are over the legal cards. `gap` is how much better the best card's edge is than the next best's, over the decisions.
 
-Without `WANDB_PROJECT` it only prints, and doesn't need `--extra wandb`. It only reads the folder. It looks every 30 seconds (`--every`), and runs until ctrl-C or for `--parts N` parts. If you start it again, it reports every part again, in a new Weights & Biases run.
+Without `WANDB_PROJECT` it only prints, and doesn't need `--extra wandb`. It only reads the folder. It looks every 30 seconds (`--every`), and runs until ctrl-C or for `--parts N` parts. If you start it again, it reports every part again, in a new Weights & Biases run. A part that's made again after it was reported isn't reported again.
 
 ## What goes in
 
