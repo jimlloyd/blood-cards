@@ -1,0 +1,226 @@
+namespace cards.net
+
+priv fn test_net(tensors: [Made]) -> Net fails { std.Malformed } { Net.load(file_of(tensors, "F32"))? }
+
+/// Hands played with random cards, one state for each time a seat has a choice in trick `from` or later.
+priv fn choices_from(from: u8, hands: u64, seed: u64) -> Vec<cards.hearts.HeartsState> {
+    let out: Vec<cards.hearts.HeartsState> = []
+    let rng = cards.rng.Xoshiro256.from_seed(seed)
+    for _ in 0..hands {
+        let st = cards.hearts.HeartsState.single_hand(cards.deal.Deal4.random_fast(mut rng), cards.hearts.HeartsRules.standard())
+        while st.phase == .Playing {
+            let legal = st.legal_moves()
+            if st.trick_no >= from && legal.len() >= 2 { out.push(st.clone()) }
+            let k = rng.next_u64() % legal.len().to_u64()
+            st.apply_play_legal(legal.nth_card(k.to_u8()) ?? cards.core.TWO_OF_CLUBS)
+        }
+    }
+    out
+}
+
+/// How many points better than the other three's average `me` ended.
+priv fn true_edge(st: cards.hearts.HeartsState, me: u64) -> f64 {
+    let s = st.hand_scores()
+    let all = s[0].to_f64() + s[1].to_f64() + s[2].to_f64() + s[3].to_f64()
+    (all - 4.0 * s[me].to_f64()) / 3.0
+}
+
+priv fn same(a: Outcome, b: Outcome) -> bool {
+    close(a.hearts, b.hearts, 1e-9) && close(a.queen, b.queen, 1e-9) && close(a.trick, b.trick, 1e-9)
+        && close(a.my_moon, b.my_moon, 1e-9) && close(a.other_moon, b.other_moon, 1e-9)
+}
+
+/// A hand where the seats, North first, have taken this many hearts, and seat `queen` the queen of spades (4: nobody).
+priv fn taken(hearts: [u64; 4], queen: u64) -> cards.hearts.HeartsState {
+    let st = cards.hearts.HeartsState.single_hand(
+        cards.deal.Deal4.random_fast(mut cards.rng.Xoshiro256.from_seed(1)), cards.hearts.HeartsRules.standard())
+    let left = cards.core.CardSet.of_suit(.Hearts)
+    for s in 0..4u64 {
+        for _ in 0..hearts[s] { if left.pop_lowest() is .Some(c) { st.taken_by[s].insert(c) } }
+        st.points_taken[s] = hearts[s].to_u8()
+        if s == queen {
+            st.taken_by[s].insert(cards.core.QUEEN_OF_SPADES)
+            st.points_taken[s] += 13
+        }
+    }
+    st
+}
+
+test "look: cards already taken settle what they can, and leave the rest of the guess" {
+    let guess = Outcome { hearts: 5.0, queen: 0.5, trick: 0.6, my_moon: 0.3, other_moon: 0.4 }
+    // Hearts taken and who took the queen; then the hearts, queen, my moon and another's moon that North should expect.
+    for (hearts, queen, want) in [
+        ([0u64, 0, 0, 0], 4u64, [5.0f64, 0.5, 0.3, 0.4]),
+        ([3, 0, 0, 0], 4, [5.0, 0.5, 0.3, 0.0]),
+        ([7, 0, 0, 0], 4, [7.0, 0.5, 0.3, 0.0]),
+        ([0, 3, 0, 0], 4, [5.0, 0.5, 0.0, 0.4]),
+        ([0, 0, 10, 0], 4, [3.0, 0.5, 0.0, 0.4]),
+        ([0, 4, 3, 2], 4, [4.0, 0.5, 0.0, 0.0]),
+        ([0, 1, 0, 1], 4, [5.0, 0.5, 0.0, 0.0]),
+        ([2, 1, 0, 0], 4, [5.0, 0.5, 0.0, 0.0]),
+        ([0, 0, 0, 0], 0, [5.0, 1.0, 0.3, 0.0]),
+        ([0, 0, 0, 0], 3, [5.0, 0.0, 0.0, 0.4]),
+        ([0, 2, 0, 0], 3, [5.0, 0.0, 0.0, 0.0]),
+        ([13, 0, 0, 0], 0, [13.0, 1.0, 1.0, 0.0]),
+        ([0, 0, 13, 0], 2, [0.0, 0.0, 0.0, 1.0]),
+        ([6, 7, 0, 0], 1, [6.0, 0.0, 0.0, 0.0]),
+    ] {
+        let got = settled(guess, taken(hearts, queen), .North)
+        assert same(got, Outcome { hearts: want[0], queen: want[1], trick: 0.6, my_moon: want[2], other_moon: want[3] })
+    }
+    // The same from another seat: West has the seven hearts.
+    let west = settled(guess, taken([0, 0, 0, 7], 4), .West)
+    assert same(west, Outcome { hearts: 7.0, queen: 0.5, trick: 0.6, my_moon: 0.3, other_moon: 0.0 })
+}
+
+test "look: a hand with no more choices for me is scored as it ends" {
+    for net in [test_net(plain())?, test_net(window())?] {
+        let (seen, moons) = (0u64, 0u64)
+        for st in choices_from(11, 300, 5) {
+            let me = st.current_seat()
+            let scan = st.legal_moves()
+            while scan.pop_lowest() is .Some(card) {
+                let start = st.clone()
+                start.apply_play_legal(card)
+                let end = start.clone()
+                while end.phase == .Playing {
+                    end.apply_play_legal(net.choose(end.observation(end.current_seat()), end.legal_moves()))
+                }
+                let got = follow(net, start, me, card)
+                assert close(got.edge(), true_edge(end, me.index()), 1e-9)
+                assert got.trick == (if end.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 })
+                if got.my_moon == 1.0 || got.other_moon == 1.0 { moons += 1 }
+                seen += 1
+            }
+        }
+        assert seen > 500 && moons > 0
+    }
+}
+
+test "look: with a choice still to come, the net's numbers for the card I'd play there stand" {
+    let net = test_net(window())?
+    let (stops, late) = (0u64, 0u64)
+    for st in choices_from(3, 12, 6) {
+        let me = st.current_seat()
+        let card = st.legal_moves().highest() ?? continue
+        let game = st.clone()
+        game.apply_play_legal(card)
+        let start = game.clone()
+        while game.phase == .Playing && (game.current_seat() != me || game.legal_moves().len() < 2) {
+            game.apply_play_legal(net.choose(game.observation(game.current_seat()), game.legal_moves()))
+        }
+        if game.phase != .Playing { continue }
+        let legal = game.legal_moves()
+        let view = game.observation(me)
+        let mine = net.choose(view, legal)
+        let all = net.outcomes(cards.data.net_input(view, legal), legal)
+        for row in 0..legal.len().to_u64() {
+            if legal.nth_card(row.to_u8()) != .Some(mine) { continue }
+            let want = all[row]
+            want.trick = if game.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 }
+            assert same(follow(net, start, me, card), settled(want, game, me))
+            if row > 0 { late += 1 }
+        }
+        stops += 1
+    }
+    // Often enough not the first card, or a wrong row would pass.
+    assert stops > 100 && late > 30
+}
+
+test "look: every card is averaged over the same arrangements, all of them when they are few" {
+    let net = test_net(plain())?
+    let (few, many) = (0u64, 0u64)
+    for st in choices_from(9, 15, 7) {
+        let view = st.observation(st.current_seat())
+        let legal = st.legal_moves()
+        let space = view.undetermined_space()
+        let count = space.count_u64()
+        for worlds in [1u64, 6, count] {
+            if worlds > 60 { continue }
+            let rng = cards.rng.Xoshiro256.from_seed(8)
+            let want: [Outcome; 13] = [Outcome {}; 13]
+            let n = if count <= worlds { few += 1; count } else { many += 1; worlds }
+            for id in 0..n {
+                let hands = if count <= worlds { space.unrank_u64_unchecked(id) } else { let (h, _) = space.sample(mut rng); h }
+                let world = view.world(hands, mut rng)
+                for row in 0..legal.len().to_u64() {
+                    let card = legal.nth_card(row.to_u8()) ?? continue
+                    let game = world.clone()
+                    game.apply_play_legal(card)
+                    let o = follow(net, game, view.seat, card)
+                    want[row].hearts += o.hearts / n.to_f64()
+                    want[row].queen += o.queen / n.to_f64()
+                    want[row].trick += o.trick / n.to_f64()
+                    want[row].my_moon += o.my_moon / n.to_f64()
+                    want[row].other_moon += o.other_moon / n.to_f64()
+                }
+            }
+            let got = net.look_ahead(view, legal, worlds, mut cards.rng.Xoshiro256.from_seed(8))
+            for row in 0..13u64 { assert same(got[row], want[row]) }
+            // With every arrangement counted there is no luck left.
+            if count <= worlds {
+                let again = net.look_ahead(view, legal, worlds + 5, mut cards.rng.Xoshiro256.from_seed(9))
+                for row in 0..13u64 { assert same(got[row], again[row]) }
+            }
+        }
+    }
+    assert few > 20 && many > 20
+}
+
+test "look: the card with the best average is played, and with no arrangements the net's own" {
+    let net = test_net(window())?
+    let changed: u64 = 0
+    for st in choices_from(6, 12, 10) {
+        let view = st.observation(st.current_seat())
+        let legal = st.legal_moves()
+        let all = net.look_ahead(view, legal, 4, mut cards.rng.Xoshiro256.from_seed(11))
+        let card = net.look_choose(view, legal, 4, mut cards.rng.Xoshiro256.from_seed(11))
+        for row in 0..legal.len().to_u64() {
+            if legal.nth_card(row.to_u8()) != .Some(card) { continue }
+            for other in 0..legal.len().to_u64() { assert all[row].edge() >= all[other].edge() - 1e-8 }
+        }
+        assert legal.contains(card)
+        assert net.look_choose(view, legal, 0, mut cards.rng.Xoshiro256.from_seed(11)) == net.choose(view, legal)
+        if card != net.choose(view, legal) { changed += 1 }
+        let only = cards.core.CardSet.singleton(legal.highest() ?? card)
+        assert net.look_choose(view, only, 4, mut cards.rng.Xoshiro256.from_seed(11)) == (legal.highest() ?? card)
+    }
+    assert changed > 10
+}
+
+test "net: of rows that are level but for their last digits, the lowest is best" {
+    let all: [Outcome; 13] = [Outcome {}; 13]
+    all[1].hearts = -0.000_000_000_1
+    assert best_row(all, 13) == 0
+    all[12].hearts = -0.001
+    assert best_row(all, 13) == 12
+    assert best_row(all, 12) == 0
+}
+
+test "net: all thirteen cards can be legal" {
+    let net = test_net(plain())?
+    let legal = cards.core.CardSet.of_suit(.Spades)
+    let all = net.outcomes(made_input(), legal)
+    let scan = legal
+    for row in 0..13u64 {
+        let card = scan.pop_lowest() ?? continue
+        assert all[row].edge() == net.outcomes(made_input(), cards.core.CardSet.singleton(card))[0].edge()
+    }
+    assert scan.is_empty() && all[12].trick > 0.0
+}
+
+test "net: the widest layer allowed is read, and a header may not run past the file" {
+    let wide: Vec<Made> = []
+    layer(mut wide, "net.0", 525, MAX_WIDTH)
+    layer(mut wide, "net.2", MAX_WIDTH, 8)
+    layer(mut wide, "net.4", 8, 260)
+    assert !refused(file_of(wide, "F32"))
+    for more in 0..10u64 {
+        let file = std.bytes.Bytes.new()
+        file.push_u64_le(2 + more)
+        file.push_str("{}")
+        let ok = true
+        let _ = has_tensor(file.view_of(), "t") catch { std.Malformed { .. } => { ok = false; false } }
+        assert ok == (more == 0)
+    }
+}

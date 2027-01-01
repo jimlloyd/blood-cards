@@ -10,11 +10,15 @@ pub enum Player {
     Lowest
     Noisy { one_in: u64 }
     Simulating { worlds: u64 }
+    /// A trained net, number `id` of the nets the contest is given, looking ahead through `worlds` arrangements (0: not at all).
+    Net { id: u64, worlds: u64 }
 }
 
-/// Chooses a legal card for `p` using only `view`, `legal`, and the choice's RNG stream.
+/// Chooses a legal card for `p` using only `view`, `legal`, and the choice's RNG stream. `nets` holds the nets that a
+/// `.Net` player names.
 pub fn Player.choose(
     p: Player,
+    nets: [cards.net.Net],
     view: cards.hearts.HeartsView,
     legal: cards.core.CardSet,
     mut rng: cards.rng.Xoshiro256,
@@ -31,6 +35,7 @@ pub fn Player.choose(
             }
         }
         .Simulating { worlds } => cards.sim.simulated_play(view, legal, worlds, mut rng)
+        .Net { id, worlds } => nets[id].look_choose(view, legal, worlds, mut rng)
     }
 }
 
@@ -38,6 +43,7 @@ pub fn Player.choose(
 pub fn play_hand(
     deal: cards.deal.Deal4,
     players: [Player; 4],
+    nets: [cards.net.Net],
     chance_seed: u64,
     rules: cards.hearts.HeartsRules,
 ) -> [i16; 4] {
@@ -46,7 +52,7 @@ pub fn play_hand(
         let seat = state.current_seat()
         let stream_id: u64 = seat.index() * 13 + state.trick_no.to_u64()
         let rng = cards.rng.Xoshiro256.from_stream(chance_seed, stream_id)
-        let card = players[seat.index()].choose(state.observation(seat), state.legal_moves(), mut rng)
+        let card = players[seat.index()].choose(nets, state.observation(seat), state.legal_moves(), mut rng)
         state.apply_play_legal(card)
     }
     state.hand_scores()
@@ -146,7 +152,6 @@ pub struct BothWays {
     pub overall: Edge
 }
 
-@derive(Copy)
 priv struct ContestChunk {
     start_deal: u64
     count: u64
@@ -196,7 +201,7 @@ priv fn build_chunks(
     out
 }
 
-priv fn run_swapped_chunk(c: ContestChunk) -> SwappedPair {
+priv fn run_swapped_chunk(c: ContestChunk, nets: [cards.net.Net]) -> SwappedPair {
     let edge = Edge { unit: 4 }
     let wins = Edge { unit: 4 }
     for i in 0..c.count {
@@ -215,8 +220,8 @@ priv fn run_swapped_chunk(c: ContestChunk) -> SwappedPair {
         p2[0] = c.baseline
         p2[mate] = c.baseline
 
-        let s1 = play_hand(deal, p1, chance_seed, c.rules)
-        let s2 = play_hand(deal, p2, chance_seed, c.rules)
+        let s1 = play_hand(deal, p1, nets, chance_seed, c.rules)
+        let s2 = play_hand(deal, p2, nets, chance_seed, c.rules)
 
         let cand1: i64 = s1[0].to_i64() + s1[mate].to_i64()
         let base1: i64 = s1[o1].to_i64() + s1[o2].to_i64()
@@ -232,7 +237,7 @@ priv fn run_swapped_chunk(c: ContestChunk) -> SwappedPair {
     SwappedPair { edge, wins }
 }
 
-priv fn run_both_ways_chunk(c: ContestChunk) -> BothWays {
+priv fn run_both_ways_chunk(c: ContestChunk, nets: [cards.net.Net]) -> BothWays {
     let alone = Edge { unit: 12 }
     let crowd = Edge { unit: 12 }
     let overall = Edge { unit: 24 }
@@ -244,7 +249,7 @@ priv fn run_both_ways_chunk(c: ContestChunk) -> BothWays {
         for seat_idx in 0..4u64 {
             let players: [Player; 4] = [c.baseline; 4]
             players[seat_idx] = c.candidate
-            let scores = play_hand(deal, players, chance_seed, c.rules)
+            let scores = play_hand(deal, players, nets, chance_seed, c.rules)
             alone_sum += score_sum(scores) - scores[seat_idx].to_i64() * 4
         }
 
@@ -252,7 +257,7 @@ priv fn run_both_ways_chunk(c: ContestChunk) -> BothWays {
         for seat_idx in 0..4u64 {
             let players: [Player; 4] = [c.candidate; 4]
             players[seat_idx] = c.baseline
-            let scores = play_hand(deal, players, chance_seed, c.rules)
+            let scores = play_hand(deal, players, nets, chance_seed, c.rules)
             crowd_sum += scores[seat_idx].to_i64() * 4 - score_sum(scores)
         }
 
@@ -267,11 +272,12 @@ priv fn run_both_ways_chunk(c: ContestChunk) -> BothWays {
 pub fn swapped_pair(
     candidate: Player,
     baseline: Player,
+    nets: [cards.net.Net],
     cfg: ContestConfig,
     rules: cards.hearts.HeartsRules,
 ) -> SwappedPair needs { std.tasks.Tasks } {
     let chunks = build_chunks(candidate, baseline, cfg, rules)
-    let partials = std.tasks.par_map(chunks, { c => run_swapped_chunk(c) })
+    let partials = std.tasks.par_map(chunks, { c => run_swapped_chunk(c, nets) })
     let edge = Edge { unit: 4 }
     let wins = Edge { unit: 4 }
     for p in partials {
@@ -285,11 +291,12 @@ pub fn swapped_pair(
 pub fn both_ways(
     candidate: Player,
     baseline: Player,
+    nets: [cards.net.Net],
     cfg: ContestConfig,
     rules: cards.hearts.HeartsRules,
 ) -> BothWays needs { std.tasks.Tasks } {
     let chunks = build_chunks(candidate, baseline, cfg, rules)
-    let partials = std.tasks.par_map(chunks, { c => run_both_ways_chunk(c) })
+    let partials = std.tasks.par_map(chunks, { c => run_both_ways_chunk(c, nets) })
     let alone = Edge { unit: 12 }
     let crowd = Edge { unit: 12 }
     let overall = Edge { unit: 24 }
