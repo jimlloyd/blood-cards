@@ -1,47 +1,321 @@
 namespace cardwindow
 
-/// What the player did.
-@derive(Copy, Eq) pub enum Msg { Play }
+/// The four suits in the order they appear in South's hand.
+@derive(Copy, Eq) pub enum Suit { Clubs, Diamonds, Spades, Hearts }
 
-/// The queen of spades is in the hand until she is clicked, and then on the table.
-@derive(Copy, Eq) pub struct Table { played: bool = false }
+/// A playing card, with ranks from 2 to 14 (11 is jack, 14 is ace).
+@derive(Copy, Eq) pub struct Card { suit: Suit, rank: u8 }
 
-const CARD_W: f32 = 120.0
-const CARD_H: f32 = 168.0
+/// The four seats around the table, with the player at South.
+@derive(Copy, Eq) pub enum Seat { South, West, North, East }
 
-/// One card, face up: its rank and suit in two corners, and its suit in the middle.
-fn card(mut v: ui.View<Msg>, key: str, rank: str, suit: str, ink: ui.Color, click: Option<Msg>) {
-    let face = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0xFDFCF8, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0xFFF4D6, 1.0)), border: .Some(ui.Color.from_rgb(0x9A9A9A, 1.0)), border_w: 1.0,
-        radius: 10.0, pad: ui.Insets.all(8.0),
-    })
-    let corner = v.style(ui.Style { color: .Some(ink), font: ui.Font { size_pt: 20.0 } })
-    let pip = v.style(ui.Style { color: .Some(ink), font: ui.Font { size_pt: 56.0 } })
-    v.col(key, ui.Box { w: .Fixed { pt: CARD_W }, h: .Fixed { pt: CARD_H }, style: face, justify: .SpaceBetween }) { mut v =>
-        if click is .Some(m) { v.on_click(m) }
-        v.text("top", "$rank$suit", corner)
-        v.row("middle", ui.Box { justify: .Center }) { mut v => v.text("pip", suit, pip) }
-        v.row("foot", ui.Box { justify: .End }) { mut v => v.text("bottom", "$rank$suit", corner) }
+/// Actions the player can take at the table.
+@derive(Copy, Eq) pub enum Msg { Play { card: Card }, Again }
+
+/// The table state for the first trick.
+@derive(Copy, Eq) pub struct Table { played: Option<Card> = .None }
+
+pub const WINDOW_W: f32 = 1080.0
+pub const WINDOW_H: f32 = 760.0
+pub const BACKS: u64 = 12
+
+pub const HAND: [Card; 13] = [
+    Card { suit: .Clubs, rank: 4 },
+    Card { suit: .Clubs, rank: 8 },
+    Card { suit: .Clubs, rank: 12 },
+    Card { suit: .Diamonds, rank: 3 },
+    Card { suit: .Diamonds, rank: 10 },
+    Card { suit: .Diamonds, rank: 13 },
+    Card { suit: .Diamonds, rank: 14 },
+    Card { suit: .Spades, rank: 5 },
+    Card { suit: .Spades, rank: 12 },
+    Card { suit: .Spades, rank: 14 },
+    Card { suit: .Hearts, rank: 2 },
+    Card { suit: .Hearts, rank: 7 },
+    Card { suit: .Hearts, rank: 11 },
+]
+
+const LEAD_WEST: Card = Card { suit: .Clubs, rank: 2 }
+const LEAD_NORTH: Card = Card { suit: .Clubs, rank: 9 }
+const LEAD_EAST: Card = Card { suit: .Clubs, rank: 13 }
+
+const CARD_W: f32 = 102.0
+const CARD_H: f32 = 144.0
+const HAND_STEP: f32 = 56.0
+const HAND_W: f32 = 774.0
+
+const BACK_W: f32 = 64.0
+const BACK_H: f32 = 90.0
+const NORTH_STEP: f32 = 28.0
+const NORTH_W: f32 = 372.0
+const SIDE_STEP: f32 = 24.0
+const SIDE_H: f32 = 328.0
+
+const TRICK_W: f32 = 390.0
+const TRICK_H: f32 = 342.0
+const TRICK_PAD_X: f32 = 26.0
+const TRICK_PAD_Y: f32 = 18.0
+const TRICK_MID_X: f32 = 144.0
+const TRICK_EAST_X: f32 = 262.0
+const TRICK_SIDE_Y: f32 = 99.0
+const TRICK_SOUTH_Y: f32 = 180.0
+
+const BAR_H: f32 = 46.0
+
+const RANK_LABELS: [str; 15] = [
+    "", "", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A",
+]
+
+const RANK_NAMES: [str; 15] = [
+    "", "", "2", "3", "4", "5", "6", "7", "8", "9", "10", "jack", "queen", "king", "ace",
+]
+
+priv fn rank_label(rank: u8) -> str {
+    let i = rank.to_u64()
+    if i < 15 { RANK_LABELS[i] } else { "" }
+}
+
+priv fn rank_name(rank: u8) -> str {
+    let i = rank.to_u64()
+    if i < 15 { RANK_NAMES[i] } else { "" }
+}
+
+priv fn suit_symbol(suit: Suit) -> str {
+    match suit { .Clubs => "♣", .Diamonds => "♦", .Spades => "♠", .Hearts => "♥" }
+}
+
+priv fn suit_name(suit: Suit) -> str {
+    match suit { .Clubs => "clubs", .Diamonds => "diamonds", .Spades => "spades", .Hearts => "hearts" }
+}
+
+priv fn is_red(suit: Suit) -> bool {
+    match suit { .Diamonds => true, .Hearts => true, .Clubs => false, .Spades => false }
+}
+
+/// Only a club may be played, and only while South has not yet played.
+pub fn can_play(s: Table, card: Card) -> bool {
+    match s.played {
+        .None => card.suit == .Clubs
+        .Some(_) => false
     }
 }
 
-pub fn draw(s: Table, mut v: ui.View<Msg>) {
-    let felt = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1F6B45, 1.0)), pad: ui.Insets.all(24.0) })
-    let note = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xFFFFFF, 1.0)) })
-    let black = ui.Color.from_rgb(0x1A1A1A, 1.0)
-    v.col("felt", ui.Box { h: .Fill, align: .Center, justify: .SpaceBetween, style: felt }) { mut v =>
-        v.text("say", if s.played { "You played the queen of spades." } else { "Click the card to play it." }, note)
-        if s.played {
-            card(mut v, "table", "Q", "♠", black, .None)
-            v.text("empty", "Your hand is empty.", note)
-        } else {
-            card(mut v, "hand", "Q", "♠", black, .Some(.Play))
+priv fn card_face(mut v: ui.View<Msg>, card: Card, dimmed: bool, highlight: bool, click: Option<Msg>) {
+    let paper = if dimmed {
+        ui.Color.from_rgb(0xBEBDB5, 1.0)
+    } else {
+        if highlight { ui.Color.from_rgb(0xFFFEF9, 1.0) } else { ui.Color.from_rgb(0xFCFBF7, 1.0) }
+    }
+    let rim = if dimmed {
+        ui.Color.from_rgb(0x7D7B74, 1.0)
+    } else {
+        if highlight { ui.Color.from_rgb(0x9A9488, 1.0) } else { ui.Color.from_rgb(0xB4AEA2, 1.0) }
+    }
+    let hover_fill: Option<ui.Color> = if highlight { .Some(ui.Color.from_rgb(0xFFF5D1, 1.0)) } else { .None }
+    let pressed_fill: Option<ui.Color> = if highlight { .Some(ui.Color.from_rgb(0xF5E4AF, 1.0)) } else { .None }
+    let hover_rim: Option<ui.Color> = if highlight { .Some(ui.Color.from_rgb(0xD4A024, 1.0)) } else { .None }
+    let ink = if dimmed {
+        if is_red(card.suit) { ui.Color.from_rgb(0x8E2836, 1.0) } else { ui.Color.from_rgb(0x454545, 1.0) }
+    } else {
+        if is_red(card.suit) { ui.Color.from_rgb(0xC8102E, 1.0) } else { ui.Color.from_rgb(0x1A1A1A, 1.0) }
+    }
+    let face = v.style(ui.Style {
+        bg: .Some(paper),
+        hover_bg: hover_fill,
+        pressed_bg: pressed_fill,
+        border: .Some(rim),
+        hover_border: hover_rim,
+        border_w: if highlight { 1.25 } else { 1.0 },
+        radius: 9.0,
+        pad: ui.Insets.xy(7.0, 5.0),
+        shadow_blur: if highlight { 10.0 } else { 7.0 },
+        shadow_dy: if highlight { 4.0 } else { 2.5 },
+        shadow_alpha: if highlight { 0.34 } else { 0.26 },
+    })
+    let rank_style = v.style(ui.Style {
+        color: .Some(ink),
+        font: ui.Font { size_pt: 15.0, face: ui.FACE_BOLD },
+    })
+    let corner_suit_style = v.style(ui.Style {
+        color: .Some(ink),
+        font: ui.Font { size_pt: 13.0, face: ui.FACE_REGULAR },
+    })
+    let pip_style = v.style(ui.Style {
+        color: .Some(ink),
+        font: ui.Font { size_pt: 34.0, face: ui.FACE_REGULAR },
+    })
+    let r = rank_label(card.rank)
+    let sym = suit_symbol(card.suit)
+    v.col("card", ui.Box { w: .Fixed { pt: CARD_W }, h: .Fixed { pt: CARD_H }, style: face, justify: .SpaceBetween }) { mut v =>
+        if click is .Some(m) { v.on_click(m) }
+        v.col("top", ui.Box { w: .Hug, align: .Center }) { mut v =>
+            v.text("rank", r, rank_style)
+            v.text("suit", sym, corner_suit_style)
+        }
+        v.row("mid", ui.Box { justify: .Center }) { mut v =>
+            v.text("pip", sym, pip_style)
+        }
+        v.row("foot", ui.Box { justify: .End }) { mut v =>
+            v.col("bot", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                v.text("suit", sym, corner_suit_style)
+                v.text("rank", r, rank_style)
+            }
         }
     }
 }
 
-pub fn on(mut s: Table, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    match move msg { .Play => s.played = true }
+priv fn card_back(mut v: ui.View<Msg>, w: f32, h: f32) {
+    let outer = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xF7F5EE, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x8C897F, 1.0)),
+        border_w: 1.0,
+        radius: 7.0,
+        pad: ui.Insets.all(4.0),
+        shadow_blur: 6.0,
+        shadow_dy: 2.0,
+        shadow_alpha: 0.26,
+    })
+    let field = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1D3F72, 1.0)),
+        border: .Some(ui.Color.from_rgb(0xD4AF5A, 1.0)),
+        border_w: 1.5,
+        radius: 4.0,
+    })
+    let emblem = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xD4AF5A, 1.0)),
+        font: ui.Font { size_pt: 15.0, face: ui.FACE_REGULAR },
+    })
+    v.col("back", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: outer }) { mut v =>
+        v.col("field", ui.Box { h: .Fill, align: .Center, justify: .Center, style: field }) { mut v =>
+            v.text("mark", "♦", emblem)
+        }
+    }
 }
 
-pub fn main() -> u8 { provide { ui.WindowHost } { ui.app.run("One card", 480.0, 480.0, Table {}, draw, on) } }
+priv fn draw_north(mut v: ui.View<Msg>) {
+    v.stack("north", ui.Box { w: .Fixed { pt: NORTH_W }, h: .Fixed { pt: BACK_H } }) { mut v =>
+        for i in 0..BACKS {
+            v.row_ix(i, ui.Box { w: .Hug, pad: ui.Insets { left: i.to_f32() * NORTH_STEP } }) { mut v =>
+                card_back(mut v, BACK_W, BACK_H)
+            }
+        }
+    }
+}
+
+priv fn draw_side(mut v: ui.View<Msg>, key: str) {
+    v.stack(key, ui.Box { w: .Fixed { pt: BACK_H }, h: .Fixed { pt: SIDE_H } }) { mut v =>
+        for i in 0..BACKS {
+            v.row_ix(i, ui.Box { w: .Hug, pad: ui.Insets { top: i.to_f32() * SIDE_STEP } }) { mut v =>
+                card_back(mut v, BACK_H, BACK_W)
+            }
+        }
+    }
+}
+
+priv fn draw_trick(mut v: ui.View<Msg>, s: Table) {
+    let mat = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x164E32, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x2A7850, 1.0)),
+        border_w: 1.0,
+        radius: 22.0,
+    })
+    let well = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x12422A, 0.55)),
+        border: .Some(ui.Color.from_rgb(0x4C9A70, 0.55)),
+        border_w: 1.5,
+        radius: 9.0,
+    })
+    v.stack("trick", ui.Box { w: .Fixed { pt: TRICK_W }, h: .Fixed { pt: TRICK_H }, style: mat }) { mut v =>
+        v.row("west", ui.Box { w: .Hug, pad: ui.Insets { left: TRICK_PAD_X, top: TRICK_SIDE_Y } }) { mut v =>
+            card_face(mut v, LEAD_WEST, false, false, .None)
+        }
+        v.row("north", ui.Box { w: .Hug, pad: ui.Insets { left: TRICK_MID_X, top: TRICK_PAD_Y } }) { mut v =>
+            card_face(mut v, LEAD_NORTH, false, false, .None)
+        }
+        v.row("east", ui.Box { w: .Hug, pad: ui.Insets { left: TRICK_EAST_X, top: TRICK_SIDE_Y } }) { mut v =>
+            card_face(mut v, LEAD_EAST, false, false, .None)
+        }
+        match s.played {
+            .None => {
+                v.row("slot", ui.Box { w: .Hug, pad: ui.Insets { left: TRICK_MID_X, top: TRICK_SOUTH_Y } }) { mut v =>
+                    v.rect("well", ui.Box { w: .Fixed { pt: CARD_W }, h: .Fixed { pt: CARD_H }, style: well })
+                }
+            }
+            .Some(card) => {
+                v.row("south", ui.Box { w: .Hug, pad: ui.Insets { left: TRICK_MID_X, top: TRICK_SOUTH_Y } }) { mut v =>
+                    card_face(mut v, card, false, false, .None)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_bar(mut v: ui.View<Msg>, s: Table) {
+    let bar_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x14492E, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x2A754F, 1.0)),
+        border_w: 1.0,
+        radius: 23.0,
+        pad: ui.Insets.xy(20.0, 0.0),
+    })
+    let note_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF2F5EE, 1.0)),
+        font: ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD },
+    })
+    v.row("bar", ui.Box { w: .Hug, h: .Fixed { pt: BAR_H }, align: .Center, justify: .Center, gap: 16.0, style: bar_style }) { mut v =>
+        match s.played {
+            .None => v.text("say", "Your turn: play a club", note_style)
+            .Some(card) => {
+                let r = rank_name(card.rank)
+                let sn = suit_name(card.suit)
+                v.text("say", "You played the $r of $sn", note_style)
+                v.button("again", "Start again", .Again)
+            }
+        }
+    }
+}
+
+priv fn draw_hand(mut v: ui.View<Msg>, s: Table) {
+    let awaiting = match s.played { .None => true, .Some(_) => false }
+    v.stack("hand", ui.Box { w: .Fixed { pt: HAND_W }, h: .Fixed { pt: CARD_H } }) { mut v =>
+        for i in 0u64..13 {
+            let card = HAND[i]
+            if s.played == .Some(card) { continue }
+            let playable = can_play(s, card)
+            let dimmed = if playable { false } else { awaiting }
+            v.row_ix(i, ui.Box { w: .Hug, pad: ui.Insets { left: i.to_f32() * HAND_STEP } }) { mut v =>
+                card_face(mut v, card, dimmed, playable, .Some(.Play { card }))
+            }
+        }
+    }
+}
+
+pub fn draw(s: Table, mut v: ui.View<Msg>) {
+    let felt = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1B5E3C, 1.0)),
+        pad: ui.Insets.xy(24.0, 18.0),
+    })
+    v.col("felt", ui.Box { h: .Fill, align: .Center, justify: .SpaceBetween, style: felt }) { mut v =>
+        draw_north(mut v)
+        v.row("middle", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            draw_side(mut v, "west")
+            draw_trick(mut v, s)
+            draw_side(mut v, "east")
+        }
+        draw_bar(mut v, s)
+        draw_hand(mut v, s)
+    }
+}
+
+pub fn on(mut s: Table, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Play { card } => {
+            if can_play(s, card) { s.played = .Some(card) }
+        }
+        .Again => s.played = .None
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.app.run("Hearts", WINDOW_W, WINDOW_H, Table {}, draw, on) }
+}
