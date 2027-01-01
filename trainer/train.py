@@ -98,14 +98,13 @@ def gpu(device):
     return f" gpu {torch.mps.driver_allocated_memory() / 1e9:.1f}GB" if device == "mps" else ""
 
 
-def start_wandb(a, weights, run_id):
+def start_wandb(name, config, run_id=None):
     """The Weights & Biases run, or None without WANDB_PROJECT. It gets the numbers, the settings and how busy the
     machine is: no source, git remote, host details or console text."""
     if not os.environ.get("WANDB_PROJECT"):
         return None
     import wandb
-    return wandb.init(name=os.path.basename(a.out).removesuffix(".safetensors"), id=run_id, resume="allow",
-                      config={**vars(a), "weights": weights},
+    return wandb.init(name=name, id=run_id, resume="allow", config=config,
                       settings=wandb.Settings(console="off", disable_git=True, disable_code=True,
                                               x_disable_meta=True, x_save_requirements=False))
 
@@ -141,7 +140,7 @@ def main(argv=None):
             run_id = held["wandb"]
             print("goes on after step", done, flush=True)
         del held
-    run = start_wandb(a, weights, run_id)
+    run = start_wandb(os.path.basename(a.out).removesuffix(".safetensors"), {**vars(a), "weights": weights}, run_id)
     if run:
         run_id = run.id
 

@@ -99,6 +99,18 @@ MUTANTS = [
     (15, "nets.py", "h = torch.relu(self.dense(", "h = torch.tanh(self.dense(", "without_torch"),
     ("wandb", "train.py", "disable_git=True", "disable_git=False", "wandb"),
     ("defaults", "train.py", "default=3e-3", "default=1e-3", "defaults"),
+    ("watch", "watch_labels.py", "13 * hearts + 13 * queen", "13 * hearts", "numbers_by_hand"),
+    ("watch", "watch_labels.py", "hearts, win, moon, other, queen =", "hearts, win, other, moon, queen =", "numbers_by_hand"),
+    ("watch", "watch_labels.py", "y[real].mean(0)", "y.mean((0, 1))", "numbers_by_hand"),
+    ("watch", "watch_labels.py", "edge.masked_fill(~real, -torch.inf)", "edge", "numbers_by_hand"),
+    ("watch", "watch_labels.py", "return max(", "return min(", "finishing_order"),
+    ("watch", "watch_labels.py", "key=lambda name: (written(folder, name), name)", "key=str", "finishing_order"),
+    ("watch", "watch_labels.py", "            before = now\n", "            before = before or now\n", "finishing_order"),
+    ("watch", "watch_labels.py", "            done.add(name)\n", "            done.add(len(done))\n", "finishing_order"),
+    ("watch", "watch_labels.py", " and f.removesuffix(FACTS) + INPUT in files", "", "until_it_is_whole"),
+    ("watch", "watch_labels.py", "continue    # not finished yet", "numbers = None", "until_it_is_whole"),
+    ("watch", "watch_labels.py", "if len(done) == a.parts:", "if False:", "asked_for"),
+    ("watch", "watch_labels.py", "        run.finish()", "        pass", "asked_for"),
 ]
 
 
