@@ -45,6 +45,7 @@ pub enum Passer {
     Heuristic
     Highest
     Random
+    Careful { care: cards.hearts.PassCare }
 }
 
 /// The three cards `p` passes from `hand`.
@@ -53,6 +54,7 @@ pub fn Passer.choose(p: Passer, hand: cards.core.CardSet, mut rng: cards.rng.Xos
         .Heuristic => cards.hearts.heuristic_pass(hand)
         .Highest => cards.hearts.highest_pass(hand)
         .Random => cards.hearts.random_pass(hand, mut rng)
+        .Careful { care } => cards.hearts.careful_pass(hand, care)
     }
 }
 

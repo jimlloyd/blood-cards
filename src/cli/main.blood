@@ -78,7 +78,8 @@ priv fn usage_text() -> str {
                                      or net:N:FILE: a trained net with N simulated hands a card (0 for none)
       --baseline P                   Baseline player: the same choices
       --pass-dir D                   Passing in --mode contest: hold (default, no passing), left, right or across
-      --candidate-pass W             How the candidate picks its three cards: heuristic (default), highest or random
+      --candidate-pass W             How the candidate picks its three cards: heuristic (default), highest, random,
+                                     or careful with any of +queen +tops +voids +hearts (see PassCare)
       --baseline-pass W              How the baseline picks its three cards: the same choices
       --out PREFIX                   Output prefix for --mode data (writes PREFIX.facts/input.safetensors)
       --trials N                     Number of hands/matches/deals to simulate (default: 10000)
@@ -163,7 +164,26 @@ priv fn parse_passer(s: str) -> cards.contest.Passer fails { CliError } {
     if s == "random" {
         return .Random
     }
-    fail CliError { msg: "invalid passer '$s' (expected heuristic, highest or random)" }
+    let bad = "invalid passer '$s' (expected heuristic, highest, random, or careful and any of +queen, +tops, +voids, +hearts)"
+    let parts = s.split("+")
+    if parts[0] != "careful" {
+        fail CliError { msg: bad }
+    }
+    let care = cards.hearts.PassCare {}
+    for part in parts[1..parts.len()] {
+        if part == "queen" {
+            care.queen = true
+        } else if part == "tops" {
+            care.tops = true
+        } else if part == "voids" {
+            care.voids = true
+        } else if part == "hearts" {
+            care.hearts = true
+        } else {
+            fail CliError { msg: bad }
+        }
+    }
+    .Careful { care }
 }
 
 priv fn format_passer(p: cards.contest.Passer) -> str {
@@ -171,6 +191,13 @@ priv fn format_passer(p: cards.contest.Passer) -> str {
         .Heuristic => "heuristic"
         .Highest => "highest"
         .Random => "random"
+        .Careful { care } => {
+            let queen = if care.queen { "+queen" } else { "" }
+            let tops = if care.tops { "+tops" } else { "" }
+            let voids = if care.voids { "+voids" } else { "" }
+            let hearts = if care.hearts { "+hearts" } else { "" }
+            "careful${queen}${tops}${voids}${hearts}"
+        }
     }
 }
 

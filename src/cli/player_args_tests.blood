@@ -53,3 +53,22 @@ test "players: a pass that isn't one is named" {
         assert why.contains("sideways")
     }
 }
+
+test "players: a careful passer is named with what it takes care of" {
+    let some = parse_passer("careful+voids+queen")?
+    assert some == .Careful { care: cards.hearts.PassCare { queen: true, voids: true } }
+    assert format_passer(some) == "careful+queen+voids"
+    assert parse_passer("careful")? == .Careful { care: cards.hearts.PassCare {} }
+    let all = "careful+queen+tops+voids+hearts"
+    assert format_passer(parse_passer(all)?) == all
+    for s in ["careful+", "careful+luck", "queen", "heuristic+queen"] {
+        let why = ""
+        let _ = parse_passer(s) catch {
+            CliError { msg } => {
+                why = msg
+                .Heuristic
+            }
+        }
+        assert why.contains(s)
+    }
+}

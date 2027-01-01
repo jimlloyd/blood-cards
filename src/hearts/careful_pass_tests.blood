@@ -1,0 +1,70 @@
+namespace cards.hearts
+
+/// A hand written as "suit letter, then ranks", such as "S:QJ542 H:AK3 C:72 D:KT9".
+priv fn hand(s: str) -> cards.core.CardSet {
+    let out = cards.core.CardSet.empty()
+    for group in s.split(" ") {
+        let suit: cards.core.Suit = if group.starts_with("C") { .Clubs } else if group.starts_with("D") { .Diamonds } else if group.starts_with("H") { .Hearts } else { .Spades }
+        for i in 2..group.len() {
+            let at = "23456789TJQKA".find(group[i..i + 1]) ?? 99
+            out.insert(cards.core.Card.new(suit, cards.core.ALL_RANKS[at]))
+        }
+    }
+    out
+}
+
+test "careful pass: with no care it is the heuristic pass" {
+    for k in 0..500u64 {
+        let rng = cards.rng.Xoshiro256.from_stream(71, k)
+        let deal = cards.deal.Deal4.random_fast(mut rng)
+        for h in deal.hands {
+            assert careful_pass(h, PassCare {}) == heuristic_pass(h)
+        }
+    }
+}
+
+test "careful pass: always three cards of the hand, whatever the care" {
+    let all_spades = hand("S:AKQJT98765432")
+    for n in 0..16u64 {
+        let care = PassCare { queen: n % 2 == 1, tops: n / 2 % 2 == 1, voids: n / 4 % 2 == 1, hearts: n / 8 == 1 }
+        assert careful_pass(all_spades, care).len() == 3
+        assert careful_pass(hand("S:AKQJT98765 C:32"), care).len() == 3
+        for k in 0..200u64 {
+            let rng = cards.rng.Xoshiro256.from_stream(72, k)
+            let deal = cards.deal.Deal4.random_fast(mut rng)
+            let out = careful_pass(deal.hands[0], care)
+            assert out.len() == 3 && out.is_subset_of(deal.hands[0])
+        }
+    }
+}
+
+test "careful pass: five spades keep the queen and four don't" {
+    let care = PassCare { queen: true }
+    assert careful_pass(hand("S:QJ542 H:93 C:AKQ D:432"), care) == hand("H:93 C:A")
+    assert careful_pass(hand("S:QJ54 H:93 C:AKQ D:5432"), care) == hand("S:Q H:93")
+    assert careful_pass(hand("S:AKQ54 H:93 C:AKQ D:432"), care) == hand("S:AK H:9")
+    assert careful_pass(hand("S:QJT98 C:5432 D:5432"), care) == hand("C:54 D:5")
+}
+
+test "careful pass: five spades keep the ace and the king, with the queen or without her" {
+    let care = PassCare { tops: true }
+    assert careful_pass(hand("S:AK542 H:93 C:AKQ D:432"), care) == hand("H:93 C:A")
+    assert careful_pass(hand("S:AK54 H:93 C:AKQ D:5432"), care) == hand("S:AK H:9")
+    assert careful_pass(hand("S:AKQ54 H:93 C:AKQ D:432"), care) == hand("S:Q H:93")
+    assert careful_pass(hand("S:AKQ54 H:93 C:AKQ D:432"), PassCare { queen: true, tops: true }) == hand("H:93 C:A")
+}
+
+test "careful pass: a suit is emptied only if the passes left can do it" {
+    let care = PassCare { voids: true }
+    assert careful_pass(hand("S:5432 H:AK3 C:762 D:KT9"), care) == hand("D:KT9")
+    assert careful_pass(hand("S:5432 H:AK3 C:72 D:KT98"), care) == hand("C:72 H:A")
+    assert careful_pass(hand("S:Q432 H:AK3 C:762 D:T98"), care) == hand("S:Q H:AK")
+    assert careful_pass(hand("S:Q432 H:AK3 C:76 D:T984"), care) == hand("S:Q C:76")
+    assert careful_pass(hand("S:65432 H:AK32 C:76 D:T9"), care) == hand("D:T9 H:A")
+    assert careful_pass(hand("S:65432 H:AKJ32 C:76 D:5"), care) == hand("C:76 D:5")
+}
+
+test "careful pass: low hearts wait their turn, and the eight doesn't" {
+    let care = PassCare { hearts: true }
+    assert careful_pass(hand("S:5432 H:8763 C:AKQ D:42"), care) == hand("H:8 C:AK")
+}
