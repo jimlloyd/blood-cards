@@ -49,10 +49,10 @@ def on_the_machine():
         if option("--first-deal") == PLAN.get("labeller fails at"):
             sys.exit("cards: no")
         commit = subprocess.run(["git", "-C", MACHINE / "bc", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-        net = pathlib.Path(option("--playout").removeprefix("net:")).read_text()
+        playout, net = option("--playout").split(":")
         for kind in ("facts", "input"):
             numbers = {k: int(option("--" + k)) for k in ("worlds", "seed", "first-deal", "trials")}
-            said = {"kind": kind, "net": net, "commit": commit, **numbers}
+            said = {"kind": kind, "playout": playout, "net": pathlib.Path(net).read_text(), "commit": commit, **numbers}
             pathlib.Path(f"{option('--out')}.{kind}.safetensors").write_text(json.dumps(said))
     elif ME == "sleep":
         time.sleep(.05)

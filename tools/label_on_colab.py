@@ -59,7 +59,7 @@ echo "labelling with $BLOOD_THREADS threads"
 while read -r name first deals worlds; do
   new=parts/$name.new
   mkdir $new
-  ./cards --mode data --playout net:net.safetensors --worlds $worlds --seed {seed} --first-deal $first --trials $deals --out $new/$name < /dev/null
+  ./cards --mode data --playout {playout}:net.safetensors --worlds $worlds --seed {seed} --first-deal $first --trials $deals --out $new/$name < /dev/null
   (cd $new && sha256sum *.safetensors > sums && gzip -1 *.safetensors)
   mv $new parts/$name
 done <<END
@@ -86,6 +86,9 @@ def arguments():
     p.add_argument("--deals", type=int, default=160000, help="training deals (default: 160000)")
     p.add_argument("--worlds", type=int, default=40, help="simulated hands a card, for train and val (default: 40)")
     p.add_argument("--test-worlds", type=int, default=200, help="the same for test (default: 200)")
+    p.add_argument("--to-the-end", action="store_true",
+                   help="play each simulated hand to its end, instead of letting the net guess the rest; it takes about 5 times "
+                        "as long a hand, so lower --worlds and --test-worlds")
     p.add_argument("--held-out", type=int, default=2000, help="deals in val, and in test (default: 2000)")
     p.add_argument("--part", type=int, default=10000, help="deals in each train part (default: 10000)")
     p.add_argument("--seed", type=int, default=1001, help="default: 1001")
@@ -145,6 +148,7 @@ def label_all(a, settings, todo):
     """Label every part on `todo`, on as many machines as it takes. Gives how many of them were lost."""
     def work(machine):
         text = WORK.format(net=settings["net_sha256"], repo=REPO, commit=settings["commit"], seed=a.seed,
+                           playout=settings["playout"],
                            parts="\n".join(" ".join(map(str, p)) for p in todo))
         machine.insist("upload", str(a.net), "/content/net.safetensors")
         machine.execute(START.format(work=text))
@@ -156,7 +160,8 @@ def main():
     a, began = arguments(), time.monotonic()
     settings = {"net_sha256": hashlib.sha256(a.net.read_bytes()).hexdigest(), "commit": full_commit(a.commit),
                 "seed": a.seed, "first_deal": a.first_deal, "deals": a.deals, "part": a.part, "worlds": a.worlds,
-                "held_out": a.held_out, "test_worlds": a.test_worlds}
+                "held_out": a.held_out, "test_worlds": a.test_worlds,
+                "playout": "net-to-end" if a.to_the_end else "net"}
     warn_of_alarm(a.out)
     check_folder(a.out, settings, "*" + FACTS, "part")
     parts, lost = all_parts(a), 0
