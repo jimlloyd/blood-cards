@@ -91,7 +91,8 @@ priv fn usage_text() -> str {
       --worlds W                     Simulated worlds per decision for --mode data, 1..65535 (default: 100)
       --passing none|rotate          Passing mode for --mode data (default: none)
       --playout P                    Who plays and labels the deals for --mode data: heuristic (default), random, or
-                                     net:FILE: a trained net, looking ahead through --worlds simulated hands a card
+                                     net:FILE: a trained net, looking ahead through --worlds simulated hands a card;
+                                     net-to-end:FILE: the same, with each of those hands played to its end
       --chunks C                     Parallel chunk count, 0 = 64 (default: 0)
       --policy random|heuristic      Player policy (default: heuristic)
       --deal-mode indexed|fast       U128 indexed unrank or Fisher-Yates (default: indexed)
@@ -354,9 +355,12 @@ priv fn parse_args(args: Vec<str>) -> CliOpts fails { CliError } {
                 opts.playout = .Random
             } else if val.starts_with("net:") && val.len() > 4 {
                 opts.net_files.push(val[4..val.len()].clone())
-                opts.playout = .Net { id: opts.net_files.len() - 1 }
+                opts.playout = .Net { id: opts.net_files.len() - 1, to_the_end: false }
+            } else if val.starts_with("net-to-end:") && val.len() > 11 {
+                opts.net_files.push(val[11..val.len()].clone())
+                opts.playout = .Net { id: opts.net_files.len() - 1, to_the_end: true }
             } else {
-                fail CliError { msg: "invalid --playout '$val' (expected heuristic, random, or net:FILE)" }
+                fail CliError { msg: "invalid --playout '$val' (expected heuristic, random, net:FILE or net-to-end:FILE)" }
             }
         } else if a == "--chunks" {
             opts.chunks = std.num.parse_u64(val) catch {

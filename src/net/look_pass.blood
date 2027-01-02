@@ -52,7 +52,7 @@ priv fn best_pass(
                 all[me.index()] = t.pass
                 let game = start.clone()
                 game.apply_passes_legal(all)
-                let out = play_on(net, mut game, me)
+                let out = play_on(net, mut game, me, false)
                 if ignore_my_moon { out.my_moon = 0.0 }
                 t.sum += out.edge()
             }

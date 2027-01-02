@@ -4,9 +4,9 @@ const NAMES: [str; 10] = ["label", "deal", "seat", "leader", "hand", "passed", "
 const TYPES: [str; 10] = ["", "U32", "U8", "U8", "U8", "U8", "U8", "U8", "U8", "U8"]
 const SHAPES: [str; 10] = ["", "", "", "", ",13", ",3", ",3", "", ",13", ",52"]
 const WIDTHS: [u64; 10] = [0, 4, 1, 1, 13, 3, 3, 1, 13, 52]
-const MODES: [(Passing, Playout); 6] = [
+const MODES: [(Passing, Playout); 7] = [
     (.None, .Heuristic), (.Rotate, .Heuristic), (.None, .Random), (.Rotate, .Random),
-    (.None, .Net { id: 1 }), (.Rotate, .Net { id: 1 }),
+    (.None, .Net { id: 1, to_the_end: false }), (.Rotate, .Net { id: 1, to_the_end: false }), (.Rotate, .Net { id: 1, to_the_end: true }),
 ]
 
 /// Net 1 is the one to use. Net 0 is there to be wrong.
@@ -28,8 +28,8 @@ priv fn label_bytes(label: Label) -> Vec<u8> {
 
 /// The label a decision should have, and the best card by it.
 priv fn expected(view: cards.hearts.HeartsView, legal: cards.core.CardSet, playout: Playout, net: cards.net.Net, mut rng: cards.rng.Xoshiro256) -> (Vec<u8>, cards.core.Card) {
-    if is_net(playout) {
-        let all = net.look_ahead(view, legal, 6, mut rng)
+    if playout is .Net { to_the_end, .. } {
+        let all = if to_the_end { net.look_to_the_end(view, legal, 6, mut rng) } else { net.look_ahead(view, legal, 6, mut rng) }
         return (label_bytes(.Chances(all)), cards.net.card_at(legal, cards.net.best_row(all, legal.len().to_u64())))
     }
     let policy: cards.sim.PolicyKind = if playout == .Random { .Random } else { .Heuristic }
@@ -129,7 +129,7 @@ priv fn push_padded(mut to: Vec<u8>, set: cards.core.CardSet, width: u8) {
 
 test "data: both files hold what the decisions say, and follow the safetensors rules" {
     let nets = two_nets()?
-    for (passing, playout) in [MODES[1], MODES[2], MODES[5]] {
+    for (passing, playout) in [MODES[1], MODES[2], MODES[5], MODES[6]] {
         let cfg = DataConfig { seed: 34, first_deal: 4_294_967_292, deals: 4, worlds: if is_net(playout) { 20 } else { 300 }, passing, playout }
         let want: Vec<Vec<u8>> = [Vec.new<u8>() for _ in 0..10u64]
         let want_x: Vec<u8> = []
@@ -156,7 +156,7 @@ test "data: both files hold what the decisions say, and follow the safetensors r
             let input = std.sys.Fs.read("x")?
             assert tensors(facts, rows, is_net(playout))? == want
             assert input.slice(input.len() - 525 * rows, input.len()) == want_x
-            let mode = if passing == .None { "none\",\"playout\":\"random" } else if is_net(playout) { "rotate\",\"playout\":\"net\",\"net_sha256\":\"${nets[1].sha256}" } else { "rotate\",\"playout\":\"heuristic" }
+            let mode = if passing == .None { "none\",\"playout\":\"random" } else if is_net(playout) { "rotate\",\"playout\":\"${if playout == MODES[6].1 { "net-to-end" } else { "net" }}\",\"net_sha256\":\"${nets[1].sha256}" } else { "rotate\",\"playout\":\"heuristic" }
             let version = if is_net(playout) { "2" } else { "1" }
             let meta = "{\"format\":\"blood-cards-hearts\",\"version\":\"${version}\",\"seed\":\"34\",\"first_deal\":\"4294967292\",\"deals\":\"4\",\"worlds\":\"${cfg.worlds}\",\"passing\":\"${mode}\"}"
             assert header_of(facts)?.get("__metadata__")?.encode() == meta
@@ -167,7 +167,7 @@ test "data: both files hold what the decisions say, and follow the safetensors r
 
 test "data: threads, repeats and splits don't change a decision" {
     let nets = two_nets()?
-    for playout in [Playout.Heuristic, Playout.Random, Playout.Net { id: 1 }] {
+    for playout in [Playout.Heuristic, Playout.Random, Playout.Net { id: 1, to_the_end: false }] {
         let cfg = DataConfig { seed: 33, first_deal: 90, deals: 340, worlds: 1, passing: .Rotate, playout }
         let (facts, input) = provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
             let _ = write_data(cfg, nets, "f", "x")?

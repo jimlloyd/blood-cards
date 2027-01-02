@@ -95,7 +95,7 @@ test "look: a hand with no more choices for me is scored as it ends" {
                 while end.phase == .Playing {
                     end.apply_play_legal(net.choose(end.observation(end.current_seat()), end.legal_moves()))
                 }
-                let got = follow(net, start, me, card)
+                let got = follow(net, start, me, card, false)
                 assert close(got.edge(), true_edge(end, me.index()), 1e-9)
                 assert got.trick == (if end.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 })
                 if got.my_moon == 1.0 || got.other_moon == 1.0 { moons += 1 }
@@ -127,7 +127,7 @@ test "look: with a choice still to come, the net's numbers for the card I'd play
             if legal.nth_card(row.to_u8()) != .Some(mine) { continue }
             let want = all[row]
             want.trick = if game.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 }
-            assert same(follow(net, start, me, card), settled(want, game, me))
+            assert same(follow(net, start, me, card, false), settled(want, game, me))
             if row > 0 { late += 1 }
         }
         stops += 1
@@ -136,10 +136,57 @@ test "look: with a choice still to come, the net's numbers for the card I'd play
     assert stops > 100 && late > 30
 }
 
+test "look: to the end, a hand is scored as it ends, whatever choices I have left" {
+    for net in [test_net(plain())?, test_net(window())?] {
+        let (later, moons, guessed) = (0u64, 0u64, 0u64)
+        for st in choices_from(3, 12, 6) {
+            let me = st.current_seat()
+            let scan = st.legal_moves()
+            while scan.pop_lowest() is .Some(card) {
+                let start = st.clone()
+                start.apply_play_legal(card)
+                let end = start.clone()
+                let more = false
+                while end.phase == .Playing {
+                    if end.current_seat() == me && end.legal_moves().len() >= 2 { more = true }
+                    end.apply_play_legal(net.choose(end.observation(end.current_seat()), end.legal_moves()))
+                }
+                let took = end.taken_by[me.index()]
+                let points = end.points_taken
+                let other: f64 = 0.0
+                for s in 0..4u64 { if s != me.index() && points[s] == 26 { other = 1.0 } }
+                let want = Outcome {
+                    hearts: took.suit_len(.Hearts).to_f64(),
+                    queen: if took.contains(cards.core.QUEEN_OF_SPADES) { 1.0 } else { 0.0 },
+                    trick: if took.contains(card) { 1.0 } else { 0.0 },
+                    my_moon: if points[me.index()] == 26 { 1.0 } else { 0.0 },
+                    other_moon: other,
+                }
+                let got = follow(net, start, me, card, true)
+                assert same(got, want) && close(got.edge(), true_edge(end, me.index()), 1e-9)
+                if more { later += 1 }
+                if want.my_moon + want.other_moon > 0.0 { moons += 1 }
+                if !same(got, follow(net, start, me, card, false)) { guessed += 1 }
+            }
+        }
+        // Mostly hands where stopping would have put the net's guess in.
+        assert later > 100 && moons > 0 && guessed > 100
+    }
+}
+
 test "look: every card is averaged over the same arrangements, all of them when they are few" {
+    for to_the_end in [false, true] { averaged(to_the_end)? }
+}
+
+priv fn look(net: Net, view: cards.hearts.HeartsView, legal: cards.core.CardSet, worlds: u64, to_the_end: bool, seed: u64) -> [Outcome; 13] {
+    let rng = cards.rng.Xoshiro256.from_seed(seed)
+    if to_the_end { net.look_to_the_end(view, legal, worlds, mut rng) } else { net.look_ahead(view, legal, worlds, mut rng) }
+}
+
+priv fn averaged(to_the_end: bool) fails { std.Malformed } {
     let net = test_net(plain())?
     let (few, many) = (0u64, 0u64)
-    for st in choices_from(9, 15, 7) {
+    for st in choices_from(if to_the_end { 7 } else { 9 }, 15, 7) {
         let view = st.observation(st.current_seat())
         let legal = st.legal_moves()
         let space = view.undetermined_space()
@@ -156,7 +203,7 @@ test "look: every card is averaged over the same arrangements, all of them when 
                     let card = legal.nth_card(row.to_u8()) ?? continue
                     let game = world.clone()
                     game.apply_play_legal(card)
-                    let o = follow(net, game, view.seat, card)
+                    let o = follow(net, game, view.seat, card, to_the_end)
                     want[row].hearts += o.hearts / n.to_f64()
                     want[row].queen += o.queen / n.to_f64()
                     want[row].trick += o.trick / n.to_f64()
@@ -164,11 +211,11 @@ test "look: every card is averaged over the same arrangements, all of them when 
                     want[row].other_moon += o.other_moon / n.to_f64()
                 }
             }
-            let got = net.look_ahead(view, legal, worlds, mut cards.rng.Xoshiro256.from_seed(8))
+            let got = look(net, view, legal, worlds, to_the_end, 8)
             for row in 0..13u64 { assert same(got[row], want[row]) }
             // With every arrangement counted there is no luck left.
             if count <= worlds {
-                let again = net.look_ahead(view, legal, worlds + 5, mut cards.rng.Xoshiro256.from_seed(9))
+                let again = look(net, view, legal, worlds + 5, to_the_end, 9)
                 for row in 0..13u64 { assert same(got[row], again[row]) }
             }
         }
@@ -196,9 +243,9 @@ test "look: after a pass, every card still meets the same arrangements, hidden p
                 let (a, b) = (world.clone(), other.clone())
                 a.apply_play_legal(card)
                 b.apply_play_legal(card)
-                let want = follow(net, a, view.seat, card)
+                let want = follow(net, a, view.seat, card, false)
                 assert same(got[row], want)
-                if row > 0 && !same(want, follow(net, b, view.seat, card)) { luck += 1 }
+                if row > 0 && !same(want, follow(net, b, view.seat, card, false)) { luck += 1 }
             }
         }
     }

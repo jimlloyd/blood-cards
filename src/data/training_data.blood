@@ -21,8 +21,8 @@ pub enum Playout {
     Heuristic
     Random
     /// A trained net, number `id` of the nets given. It looks ahead (`cards.net.Net.look_ahead`) in place of playing each
-    /// simulated hand to its end, and passes as the heuristic does.
-    Net { id: u64 }
+    /// simulated hand to its end, or with `to_the_end` does play it to its end, and it passes as the heuristic does.
+    Net { id: u64, to_the_end: bool }
 }
 
 /// Configuration for generating Hearts training data.
@@ -90,8 +90,12 @@ priv fn label(cfg: DataConfig, nets: [cards.net.Net], view: cards.hearts.HeartsV
     match cfg.playout {
         .Heuristic => simulated(view, legal, cfg.worlds, .Heuristic, mut rng)
         .Random => simulated(view, legal, cfg.worlds, .Random, mut rng)
-        .Net { id } => {
-            let all = nets[id].look_ahead(view, legal, cfg.worlds, mut rng)
+        .Net { id, to_the_end } => {
+            let all = if to_the_end {
+                nets[id].look_to_the_end(view, legal, cfg.worlds, mut rng)
+            } else {
+                nets[id].look_ahead(view, legal, cfg.worlds, mut rng)
+            }
             (.Chances(all), cards.net.card_at(legal, cards.net.best_row(all, legal.len().to_u64())))
         }
     }
@@ -138,7 +142,7 @@ pub fn play_deal(cfg: DataConfig, nets: [cards.net.Net], deal_no: u64) -> Vec<De
                 match cfg.playout {
                     .Heuristic => cards.hearts.heuristic_play(view, legal)
                     .Random => cards.hearts.random_play(legal, mut rng)
-                    .Net { id } => nets[id].choose(view, legal)
+                    .Net { id, .. } => nets[id].choose(view, legal)
                 }
             }
             decisions.push(Decision {
@@ -307,7 +311,10 @@ priv fn metadata_json(cfg: DataConfig, nets: [cards.net.Net]) -> str {
     let (version, playout_str) = match cfg.playout {
         .Heuristic => ("1", "heuristic")
         .Random => ("1", "random")
-        .Net { id } => ("2", "net\",\"net_sha256\":\"${nets[id].sha256}")
+        .Net { id, to_the_end } => {
+            let name = if to_the_end { "net-to-end" } else { "net" }
+            ("2", "${name}\",\"net_sha256\":\"${nets[id].sha256}")
+        }
     }
     "{\"format\":\"blood-cards-hearts\",\"version\":\"${version}\",\"seed\":\"${cfg.seed}\",\"first_deal\":\"${cfg.first_deal}\",\"deals\":\"${cfg.deals}\",\"worlds\":\"${cfg.worlds}\",\"passing\":\"${passing_str}\",\"playout\":\"${playout_str}\"}"
 }
