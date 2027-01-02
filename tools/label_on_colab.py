@@ -9,7 +9,8 @@ carries on. It needs Google's `colab` command, signed in. The same command again
 Colab may grant a machine although it answered a request with an error. It then has no name here. If a v5e-1 like that comes
 during the run, the run ends and says how to stop it, because somebody else may have opened it. With --only-us it's ours: the
 run stops it and carries on. After a request that got no clear answer, the run looks for such a machine for five minutes
-before it says "stopped". One that comes later than that isn't seen.
+before it says "stopped". With --only-us it also looks each time it has fetched a part, so that a later one doesn't cost
+money until the run ends. One that comes after the last look isn't seen.
 
 If a machine may have been left running, the run says so, here and in OUT/MACHINE-MAY-BE-RUNNING.txt, with the command that
 stops it. It tries to stop it for an hour first, and ctrl-C doesn't end that. Only `kill -9`, or this computer going to
@@ -372,11 +373,12 @@ def label(machine, net, work, todo, out):
     """Start the work on the machine, and collect each part as it's finished. Takes the parts that are here off `todo`."""
     machine.insist("upload", str(net), "/content/net.safetensors")
     machine.execute(START.format(work=work))
-    tries, shown = collections.Counter(), 0
+    tries, shown, fetched = collections.Counter(), 0, False
     while todo:
-        if machine.strays or machine.only_us and time.monotonic() < machine.unanswered_until:
-            machine.listed()
-            machine.stop_strays()
+        if machine.strays or machine.only_us and (fetched or time.monotonic() < machine.unanswered_until):
+            if machine.listed() is not None:    # or failed lists would use up the five tries, and end the run
+                machine.stop_strays()
+        fetched = False
         status = json.loads(re.search("^STATUS (.*)", machine.execute(LOOK), re.M)[1])
         log = status["log"].splitlines()
         for line in log[shown:]:
@@ -386,6 +388,7 @@ def label(machine, net, work, todo, out):
         for part in ready:
             if fetch(machine, part.name, status["parts"][part.name], out):
                 todo.remove(part)
+                fetched = True
                 say(f"{part.name} is here: {part.deals} deals, {len(todo)} parts to go")
                 continue
             tries[part.name] += 1

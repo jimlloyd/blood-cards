@@ -381,8 +381,32 @@ def test_a_stray_beside_a_machine_that_works(seat):
     assert said.index("got one") < said.index("m-s-stray is gone") < said.index("train2 is here")
 
 
+def test_a_stray_long_after_the_request(seat):
+    """The wait for it is over before the labelling starts. It's first listed after a part is fetched."""
+    seat.plan(new_1="503", others={STRAY: 6}, seconds=.3)
+    code, said = seat.run("--only-us", setup="t.LATE = 0")
+    assert code == 0 and seat.whole() and seat.stops("m-s-stray") == 1 and len(seat.calls("new")) == 2
+    assert said.index("val is here") < said.index("m-s-stray, a v5e-1") < said.index("m-s-stray is gone") < said.index("train2 is here")
+
+
+def test_a_failed_look_is_tried_again_after_the_next_part(seat):
+    seat.plan(others={STRAY: 4}, sessions_4="fail", seconds=.3)
+    code, said = seat.run("--only-us")
+    assert code == 0 and seat.whole() and seat.stops("m-s-stray") == 1 and len(seat.calls("new")) == 1
+    assert said.index("test is here") < said.index("m-s-stray, a v5e-1") < said.index("train2 is here")
+
+
+def test_failed_looks_at_a_stray_do_not_end_the_run(seat):
+    """It was stopped, and for a while no list can say that it's gone."""
+    seat.plan(others={STRAY: 4}, **{f"sessions_{i}": "fail" for i in range(5, 13)}, seconds=.6)
+    code, said = seat.run("--only-us", setup="t.TRYING = 30")
+    assert code == 0 and seat.whole() and len(seat.calls("new")) == 1 and "m-s-stray is gone" in said
+
+
 def test_a_stray_at_the_end_of_a_good_run(seat):
-    """Nothing was unanswered, so it's first seen when the machine is given back."""
+    """One part is missing, so it's first seen when the machine is given back."""
+    assert seat.run()[0] == 0
+    (seat.out / "train2.facts.safetensors").unlink()
     seat.plan(others={STRAY: 4})
     code, said = seat.run("--only-us")
     assert code == 0 and seat.whole() and seat.stops("m-s-stray") == 1
