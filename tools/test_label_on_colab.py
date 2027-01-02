@@ -389,6 +389,21 @@ def test_a_stray_at_the_end_of_a_good_run(seat):
     assert said.index("train2 is here") < said.index("m-s-stray is gone") < said.index("stopped:")
 
 
+def test_a_stray_after_a_machine_was_lost(seat):
+    """It's first listed when the second machine is about to be asked for."""
+    seat.plan(exec_2="die", others={STRAY: 6})
+    code, said = seat.run("--only-us")
+    assert code == 0 and seat.whole() and seat.stops("m-s-stray") == 1 and len(seat.calls("new")) == 2
+    assert said.index("LOST A MACHINE") < said.index("m-s-stray is gone") < said.index("got one", said.index("LOST A MACHINE"))
+
+
+def test_the_wait_for_a_late_machine_starts_after_the_request(seat):
+    """The request takes as long as the wait, so a wait that began with it would be over."""
+    seat.plan(new_1="lose", new_seconds=2)
+    code, said = seat.run("--only-us", "--wait", "0", setup="t.LATE = 2")
+    assert code == 1 and "a machine may still come" in said and "stopped:" in said
+
+
 def test_a_stray_and_nobody_reading(seat):
     """A closed output is no reason to leave it running."""
     seat.plan(new_1="lose", new_seconds=1)
