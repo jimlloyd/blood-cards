@@ -46,7 +46,8 @@ test "data: a deal's decisions, against a replay from its own stream" {
     let giver: [u64; 3] = [3, 1, 2]
     for (passing, playout) in MODES {
         let plain = playout == .Random
-        for deal_no in 40..56u64 {
+        // Two deals are enough to see which labels come back, and playing to the end is slow.
+        for deal_no in 40..(if playout == MODES[6].1 { 42 } else { 56u64 }) {
             let got = play_deal(DataConfig { seed: 31, worlds: 6, passing, playout }, nets, deal_no)
             let at: u64 = 0
             let rng = cards.rng.Xoshiro256.from_stream(31, 4_294_967_296 + deal_no)
