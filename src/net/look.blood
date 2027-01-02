@@ -24,10 +24,11 @@ priv fn settled(o: Outcome, game: cards.hearts.HeartsState, me: cards.core.Seat)
     out
 }
 
-/// Where `game` leads for `me`. The net plays every seat until I next have a choice, and its numbers for the card it would
-/// play there stand for the rest of the hand, except where the cards already taken settle them. A hand that ends first is
-/// counted as it ended. `trick` is about the trick where the net stopped.
-priv fn play_on(net: Net, mut game: cards.hearts.HeartsState, me: cards.core.Seat) -> Outcome {
+/// Where `game` leads for `me`, with the net playing every seat. With `to_the_end`, the hand is counted as it ended.
+/// Without, the net stops when I next have a choice, and its numbers for the card it would play there stand for the rest of
+/// the hand, except where the cards already taken settle them; a hand that ends first is counted as it ended, and `trick`
+/// is about the trick where the net stopped.
+priv fn play_on(net: Net, mut game: cards.hearts.HeartsState, me: cards.core.Seat, to_the_end: bool) -> Outcome {
     let guess = Outcome {}
     while game.phase == .Playing {
         let seat = game.current_seat()
@@ -35,7 +36,7 @@ priv fn play_on(net: Net, mut game: cards.hearts.HeartsState, me: cards.core.Sea
         let next = legal.lowest() ?? cards.core.TWO_OF_CLUBS
         if legal.len() >= 2 {
             let view = game.observation(seat)
-            if seat == me {
+            if seat == me && !to_the_end {
                 let all = net.outcomes(cards.data.net_input(view, legal), legal)
                 guess = all[best_row(all, legal.len().to_u64())]
                 break
@@ -48,9 +49,9 @@ priv fn play_on(net: Net, mut game: cards.hearts.HeartsState, me: cards.core.Sea
 }
 
 /// What `card`, just played by `me` in `start`, leads to, by `play_on`.
-priv fn follow(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat, card: cards.core.Card) -> Outcome {
+priv fn follow(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat, card: cards.core.Card, to_the_end: bool) -> Outcome {
     let game = start.clone()
-    let out = play_on(net, mut game, me)
+    let out = play_on(net, mut game, me, to_the_end)
     out.trick = if game.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 }
     out
 }
@@ -65,6 +66,29 @@ pub fn Net.look_ahead(
     view: cards.hearts.HeartsView,
     legal: cards.core.CardSet,
     worlds: u64,
+    mut rng: cards.rng.Xoshiro256,
+) -> [Outcome; 13] {
+    averages(net, view, legal, worlds, false, mut rng)
+}
+
+/// `Net.look_ahead`, but the net plays each simulated hand to its end, so none of its guesses are in the averages. It
+/// takes several times as long.
+pub fn Net.look_to_the_end(
+    net: Net,
+    view: cards.hearts.HeartsView,
+    legal: cards.core.CardSet,
+    worlds: u64,
+    mut rng: cards.rng.Xoshiro256,
+) -> [Outcome; 13] {
+    averages(net, view, legal, worlds, true, mut rng)
+}
+
+priv fn averages(
+    net: Net,
+    view: cards.hearts.HeartsView,
+    legal: cards.core.CardSet,
+    worlds: u64,
+    to_the_end: bool,
     mut rng: cards.rng.Xoshiro256,
 ) -> [Outcome; 13] {
     let sum: [Outcome; 13] = [Outcome {}; 13]
@@ -86,7 +110,7 @@ pub fn Net.look_ahead(
             let card = scan.pop_lowest() ?? break
             let game = world.clone()
             game.apply_play_legal(card)
-            let o = follow(net, game, view.seat, card)
+            let o = follow(net, game, view.seat, card, to_the_end)
             sum[row].hearts += o.hearts
             sum[row].queen += o.queen
             sum[row].trick += o.trick

@@ -59,7 +59,7 @@ def load(path, want):
     meta, tensors, at = head.pop("__metadata__"), load_file(path), 0
     version = meta.get("version")
     need(version in LABEL and list(meta) == META + ["net_sha256"] * (version == "2"), path, "metadata", meta)
-    need((meta["playout"] == "net") == (version == "2"), path, "playout", meta["playout"])
+    need((meta["playout"] in ("net", "net-to-end")) == (version == "2"), path, "playout", meta["playout"])
     if want is FACTS:
         want = LABEL[version] | FACTS
     need(list(head) == list(want), path, "tensors", list(head))
