@@ -91,12 +91,12 @@ class Seat:
         file = self.out / "MACHINE-MAY-BE-RUNNING.txt"
         return file.read_text() if file.exists() else ""
 
-    def whole(self):
+    def whole(self, playout="net"):
         """Is every part here, and each file what the labeller wrote for it?"""
         commit = subprocess.run(["git", "-C", TOOLS, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         rows = [("val", 800000, 4, 40), ("test", 900000, 4, 200), *((f"train{i}", 320000 + 10 * i, 10, 40) for i in range(3))]
-        files = {f"{name}.{kind}.safetensors": {"kind": kind, "net": "a net", "commit": commit, "worlds": worlds, "seed": 1001,
-                                                "first-deal": first, "trials": deals}
+        files = {f"{name}.{kind}.safetensors": {"kind": kind, "playout": playout, "net": "a net", "commit": commit,
+                                                "worlds": worlds, "seed": 1001, "first-deal": first, "trials": deals}
                  for name, first, deals, worlds in rows for kind in ("facts", "input")}
         return {f.name: json.loads(f.read_text()) for f in self.out.iterdir() if f.suffix not in (".json", ".txt")} == files
 
@@ -135,6 +135,11 @@ def test_a_whole_run_and_then_the_same_again(seat):
     seat.plan()
     code, said = seat.run()
     assert code == 0 and "no machine is needed" in said and seat.calls() == []
+
+
+def test_hands_played_to_the_end(seat):
+    code, said = seat.run("--to-the-end")
+    assert code == 0 and seat.whole("net-to-end"), said
 
 
 def test_it_makes_only_the_parts_that_are_missing(seat):
@@ -658,6 +663,7 @@ def test_it_shouts_when_it_cannot_tell(seat):
     (["--deals", "40"], "deals was 30 and is now 40"),
     (["--seed", "1"], "seed was 1001 and is now 1"),
     (["--commit", "HEAD~1"], "commit was"),
+    (["--to-the-end"], "playout was net and is now net-to-end"),
 ])
 def test_other_settings_are_refused(seat, more, why):
     seat.run()
