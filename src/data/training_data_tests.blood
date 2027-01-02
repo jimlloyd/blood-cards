@@ -130,7 +130,8 @@ priv fn push_padded(mut to: Vec<u8>, set: cards.core.CardSet, width: u8) {
 test "data: both files hold what the decisions say, and follow the safetensors rules" {
     let nets = two_nets()?
     for (passing, playout) in [MODES[1], MODES[2], MODES[5], MODES[6]] {
-        let cfg = DataConfig { seed: 34, first_deal: 4_294_967_292, deals: 4, worlds: if is_net(playout) { 20 } else { 300 }, passing, playout }
+        // Playing to the end is slow, and one case should fit in a test's 30 seconds.
+        let cfg = DataConfig { seed: 34, first_deal: 4_294_967_292, deals: 4, worlds: if playout == MODES[6].1 { 3 } else if is_net(playout) { 20 } else { 300 }, passing, playout }
         let want: Vec<Vec<u8>> = [Vec.new<u8>() for _ in 0..10u64]
         let want_x: Vec<u8> = []
         let rows: u64 = 0
