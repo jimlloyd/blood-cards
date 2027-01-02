@@ -117,7 +117,8 @@ def arguments():
     p.add_argument("--colab", default="colab", help="the colab command (default: colab)")
     p.add_argument("--wait", type=float, default=120, help="minutes to keep asking for each machine (default: 120)")
     p.add_argument("--only-us", action="store_true", help="nobody else opens machines on this account, and no other run of this "
-                   "is going: stop any v5e-1 with no name that comes during the run, and carry on")
+                   "is going: stop any v5e-1 with no name that comes during the run, and carry on. Nobody else includes the other "
+                   "seat: colab keeps the names in a local file, so a machine rented there has no name here and would be stopped")
     p.add_argument("--hours", type=float, default=10, help="stop everything after this long (default: 10)")
     p.add_argument("--every", type=float, default=30, help="seconds between looks at the machine (default: 30)")
     a = p.parse_args()
