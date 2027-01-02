@@ -1,5 +1,14 @@
 namespace cards.hearts
 
+/// All that a player knows when choosing the cards to pass.
+@derive(Copy, Eq, Show)
+pub struct PassView {
+    pub seat: cards.core.Seat
+    pub hand: cards.core.CardSet
+    pub pass_dir: PassDirection
+    pub rules: HeartsRules
+}
+
 /// Selects 3 distinct cards uniformly at random from `hand` for passing.
 pub fn random_pass(hand: cards.core.CardSet, mut rng: cards.rng.Xoshiro256) -> cards.core.CardSet {
     let pool: cards.core.CardSet = hand

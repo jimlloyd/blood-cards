@@ -24,11 +24,10 @@ priv fn settled(o: Outcome, game: cards.hearts.HeartsState, me: cards.core.Seat)
     out
 }
 
-/// What `card`, just played by `me` in `start`, leads to. The net plays every seat until I next have a choice, and its
-/// numbers for the card it would play there stand for the rest of the hand, except where the cards already taken settle
-/// them. A hand that ends first is counted as it ended.
-priv fn follow(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat, card: cards.core.Card) -> Outcome {
-    let game = start.clone()
+/// Where `game` leads for `me`. The net plays every seat until I next have a choice, and its numbers for the card it would
+/// play there stand for the rest of the hand, except where the cards already taken settle them. A hand that ends first is
+/// counted as it ended. `trick` is about the trick where the net stopped.
+priv fn play_on(net: Net, mut game: cards.hearts.HeartsState, me: cards.core.Seat) -> Outcome {
     let guess = Outcome {}
     while game.phase == .Playing {
         let seat = game.current_seat()
@@ -45,8 +44,15 @@ priv fn follow(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat, c
         }
         game.apply_play_legal(next)
     }
-    guess.trick = if game.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 }
     settled(guess, game, me)
+}
+
+/// What `card`, just played by `me` in `start`, leads to, by `play_on`.
+priv fn follow(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat, card: cards.core.Card) -> Outcome {
+    let game = start.clone()
+    let out = play_on(net, mut game, me)
+    out.trick = if game.taken_by[me.index()].contains(card) { 1.0 } else { 0.0 }
+    out
 }
 
 /// What each legal card leads to, lowest first, averaged over `worlds` arrangements of the hidden cards, or over every

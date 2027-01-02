@@ -36,7 +36,7 @@ priv struct CliOpts {
     pass_dir: cards.hearts.PassDirection = .Hold
     candidate_pass: cards.contest.Passer = .Heuristic
     baseline_pass: cards.contest.Passer = .Heuristic
-    /// The net files the players and the playout name, in order: `.Net { id }` has number `id`.
+    /// The net files the players, the passers and the playout name, in order: `id` in each is a number in this list.
     net_files: Vec<str> = []
     out_prefix: Option<str> = .None
     trials: u64 = 10_000
@@ -79,7 +79,10 @@ priv fn usage_text() -> str {
       --baseline P                   Baseline player: the same choices
       --pass-dir D                   Passing in --mode contest: hold (default, no passing), left, right or across
       --candidate-pass W             How the candidate picks its three cards: heuristic (default), highest, random,
-                                     or careful with any of +queen +tops +voids +hearts +long (see PassCare)
+                                     careful with any of +queen +tops +voids +hearts +long (see PassCare),
+                                     look:N:FILE: a trained net tries every pass in N simulated hands (N >= 1),
+                                     then the better half in twice as many more, and so on, or
+                                     look-nomoon:N:FILE: the same, scored as if it could never shoot the moon
       --baseline-pass W              How the baseline picks its three cards: the same choices
       --out PREFIX                   Output prefix for --mode data (writes PREFIX.facts/input.safetensors)
       --trials N                     Number of hands/matches/deals to simulate (default: 10000)
@@ -108,6 +111,21 @@ priv fn parse_positive_param(s: str, name: str, raw: str) -> u64 fails { CliErro
     n
 }
 
+/// Reads `NAME:N:FILE`, where N is at least `least`. Gives the number of the file, which goes on the end of `net_files`,
+/// and N. `what` is what `s` names, for the refusals.
+priv fn parse_net(s: str, what: str, name: str, least: u64, mut net_files: Vec<str>) -> (u64, u64) fails { CliError } {
+    let rest = s[name.len() + 1..s.len()]
+    let bad = "invalid ${what} '$s' (expected ${name}:N:FILE with N >= ${least})"
+    let colon = rest.find(":") ?? fail CliError { msg: bad }
+    let n = std.num.parse_u64(rest[0..colon]) catch {
+        std.Malformed { .. } => fail CliError { msg: bad }
+        std.Overflow { .. } => fail CliError { msg: "${what} parameter overflow '$s'" }
+    }
+    if n < least || colon + 1 == rest.len() { fail CliError { msg: bad } }
+    net_files.push(rest[colon + 1..rest.len()].clone())
+    (net_files.len() - 1, n)
+}
+
 /// Reads a player's name. A net's file goes on the end of `net_files`.
 priv fn parse_player(s: str, mut net_files: Vec<str>) -> cards.contest.Player fails { CliError } {
     if s == "heuristic" {
@@ -120,16 +138,8 @@ priv fn parse_player(s: str, mut net_files: Vec<str>) -> cards.contest.Player fa
         return .Lowest
     }
     if s.starts_with("net:") {
-        let rest = s[4..s.len()]
-        let bad = "invalid player '$s' (expected net:N:FILE with N >= 0)"
-        let colon = rest.find(":") ?? fail CliError { msg: bad }
-        let worlds = std.num.parse_u64(rest[0..colon]) catch {
-            std.Malformed { .. } => fail CliError { msg: bad }
-            std.Overflow { .. } => fail CliError { msg: "player parameter overflow '$s'" }
-        }
-        if colon + 1 == rest.len() { fail CliError { msg: bad } }
-        net_files.push(rest[colon + 1..rest.len()].clone())
-        return .Net { id: net_files.len() - 1, worlds }
+        let (id, worlds) = parse_net(s, "player", "net", 0, mut net_files)?
+        return .Net { id, worlds }
     }
     let parts = s.split(":")
     if parts.len() == 2 && parts[0] == "noisy" {
@@ -154,7 +164,8 @@ priv fn format_player(p: cards.contest.Player, net_files: [str]) -> str {
     }
 }
 
-priv fn parse_passer(s: str) -> cards.contest.Passer fails { CliError } {
+/// Reads a passer's name. A net's file goes on the end of `net_files`.
+priv fn parse_passer(s: str, mut net_files: Vec<str>) -> cards.contest.Passer fails { CliError } {
     if s == "heuristic" {
         return .Heuristic
     }
@@ -164,7 +175,15 @@ priv fn parse_passer(s: str) -> cards.contest.Passer fails { CliError } {
     if s == "random" {
         return .Random
     }
-    let bad = "invalid passer '$s' (expected heuristic, highest, random, or careful and any of +queen, +tops, +voids, +hearts, +long)"
+    if s.starts_with("look:") {
+        let (id, worlds) = parse_net(s, "passer", "look", 1, mut net_files)?
+        return .Look { id, worlds, ignore_my_moon: false }
+    }
+    if s.starts_with("look-nomoon:") {
+        let (id, worlds) = parse_net(s, "passer", "look-nomoon", 1, mut net_files)?
+        return .Look { id, worlds, ignore_my_moon: true }
+    }
+    let bad = "invalid passer '$s' (expected heuristic, highest, random, look:N:FILE, look-nomoon:N:FILE, or careful and any of +queen, +tops, +voids, +hearts, +long)"
     let parts = s.split("+")
     if parts[0] != "careful" {
         fail CliError { msg: bad }
@@ -188,7 +207,7 @@ priv fn parse_passer(s: str) -> cards.contest.Passer fails { CliError } {
     .Careful { care }
 }
 
-priv fn format_passer(p: cards.contest.Passer) -> str {
+priv fn format_passer(p: cards.contest.Passer, net_files: [str]) -> str {
     match p {
         .Heuristic => "heuristic"
         .Highest => "highest"
@@ -200,6 +219,10 @@ priv fn format_passer(p: cards.contest.Passer) -> str {
             let hearts = if care.hearts { "+hearts" } else { "" }
             let long = if care.long { "+long" } else { "" }
             "careful${queen}${tops}${voids}${hearts}${long}"
+        }
+        .Look { id, worlds, ignore_my_moon } => {
+            let name = if ignore_my_moon { "look-nomoon" } else { "look" }
+            "${name}:${worlds}:${net_files[id]}"
         }
     }
 }
@@ -221,14 +244,14 @@ priv fn parse_pass_dir(s: str) -> cards.hearts.PassDirection fails { CliError } 
 }
 
 /// What a contest's header says of the passing: nothing when nobody passes.
-priv fn format_passing(cfg: cards.contest.ContestConfig) -> str {
+priv fn format_passing(cfg: cards.contest.ContestConfig, net_files: [str]) -> str {
     let dir = match cfg.pass_dir {
         .Hold => return ""
         .Left => "left"
         .Right => "right"
         .Across => "across"
     }
-    " | pass=${dir}, candidate ${format_passer(cfg.candidate_pass)} vs baseline ${format_passer(cfg.baseline_pass)}"
+    " | pass=${dir}, candidate ${format_passer(cfg.candidate_pass, net_files)} vs baseline ${format_passer(cfg.baseline_pass, net_files)}"
 }
 
 priv fn format_edge(e: cards.contest.Edge) -> str {
@@ -288,9 +311,9 @@ priv fn parse_args(args: Vec<str>) -> CliOpts fails { CliError } {
         } else if a == "--pass-dir" {
             opts.pass_dir = parse_pass_dir(val)?
         } else if a == "--candidate-pass" {
-            opts.candidate_pass = parse_passer(val)?
+            opts.candidate_pass = parse_passer(val, mut opts.net_files)?
         } else if a == "--baseline-pass" {
-            opts.baseline_pass = parse_passer(val)?
+            opts.baseline_pass = parse_passer(val, mut opts.net_files)?
         } else if a == "--out" {
             if val.len() == 0 {
                 fail CliError { msg: "invalid --out (must not be empty)" }
@@ -437,7 +460,7 @@ priv fn run_contest(
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let nets = load_nets(net_files) ?? return 1
     let rules = cards.hearts.HeartsRules.standard()
-    let passing = format_passing(cfg)
+    let passing = format_passing(cfg, net_files)
     let cand_name = format_player(candidate, net_files)
     let base_name = format_player(baseline, net_files)
     let t0 = std.perf.now_ns()
