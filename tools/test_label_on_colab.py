@@ -43,8 +43,8 @@ class Seat:
             (self.home / kept).write_text("")
 
     def start(self, *more, first=320000, setup="pass", stderr=subprocess.STDOUT):
-        code = f"import sys; sys.path.insert(0, {str(TOOLS)!r}); import label_on_colab as t; " \
-               f"t.QUIET, t.TRYING, t.LATE = .3, 2.5, .3; {setup}; t.main()"
+        code = f"import sys; sys.path.insert(0, {str(TOOLS)!r}); import colab_machine as t, label_on_colab; " \
+               f"t.QUIET, t.TRYING, t.LATE = .3, 2.5, .3; {setup}; label_on_colab.main()"
         fake = ["--colab", str(TOOLS / "fake_colab")]
         p = subprocess.Popen([sys.executable, "-c", code, str(self.net), str(self.out), str(first), *fake, *SMALL, *more],
                              env=self.env, stdout=subprocess.PIPE, stderr=stderr, text=True)
