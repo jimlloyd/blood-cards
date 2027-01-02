@@ -57,9 +57,9 @@ test "contest: a look passer sees its own hand and the direction, and nothing of
         let (deal, chance_seed) = make_deal(33, k)
         let pass_dir = DIRS[k % 3]
         let passers: [Passer; 4] = [.Highest; 4]
-        passers[k] = .Look { id: 1, worlds: 2 }
+        passers[k] = .Look { id: 1, worlds: 2, ignore_my_moon: false }
         let view = cards.hearts.PassView { seat: cards.core.ALL_SEATS[k], hand: deal.hands[k], pass_dir, rules }
-        let mine = nets[1].look_pass(view, cards.hearts.highest_pass, 2, mut cards.rng.Xoshiro256.from_stream(chance_seed, 52 + k))
+        let mine = nets[1].look_pass(view, cards.hearts.highest_pass, 2, false, mut cards.rng.Xoshiro256.from_stream(chance_seed, 52 + k))
         // The same hand for the passer, with the other three hands moved round by one seat.
         let moved = deal
         let (a, b, c) = ((k + 1) % 4, (k + 2) % 4, (k + 3) % 4)
@@ -80,7 +80,7 @@ test "contest: a look passer sees its own hand and the direction, and nothing of
 test "contest: each side's pass from each seat is its own passer's, from that seat's hand and stream" {
     let rules = cards.hearts.HeartsRules.standard()
     let nets = [cards.net.made_net(1)?, cards.net.made_net(2)?]
-    let cfg = ContestConfig { deals: 1, pass_dir: .Right, candidate_pass: .Look { id: 1, worlds: 1 }, baseline_pass: .Random }
+    let cfg = ContestConfig { deals: 1, pass_dir: .Right, candidate_pass: .Look { id: 1, worlds: 1, ignore_my_moon: false }, baseline_pass: .Random }
     let c = build_chunks(.Heuristic, .Lowest, cfg, rules)[0]
     let (deal, chance_seed) = make_deal(34, 0)
     let (candidate, baseline) = deal_sides(c, deal, nets, chance_seed)
@@ -89,10 +89,30 @@ test "contest: each side's pass from each seat is its own passer's, from that se
         let view = cards.hearts.PassView { seat, hand: deal.hands[s], pass_dir: .Right, rules }
         let a = cards.rng.Xoshiro256.from_stream(chance_seed, 52 + s)
         let b = cards.rng.Xoshiro256.from_stream(chance_seed, 52 + s)
-        assert candidate.passes[s] == nets[1].look_pass(view, cards.hearts.highest_pass, 1, mut a)
+        assert candidate.passes[s] == nets[1].look_pass(view, cards.hearts.highest_pass, 1, false, mut a)
         assert baseline.passes[s] == cards.hearts.random_pass(deal.hands[s], mut b)
         assert candidate.passes[s] != baseline.passes[s]
     }
+}
+
+test "contest: a look passer ignores its own moon only when told to" {
+    let nets = [cards.net.made_net(1)?]
+    let apart: u64 = 0
+    for k in 0..6u64 {
+        let (deal, chance_seed) = make_deal(35, k)
+        let view = cards.hearts.PassView {
+            seat: cards.core.ALL_SEATS[k % 4], hand: deal.hands[k % 4], pass_dir: DIRS[k % 3], rules: cards.hearts.HeartsRules.standard(),
+        }
+        let passes: [cards.core.CardSet; 2] = [cards.core.CardSet.empty(); 2]
+        for (i, ignore_my_moon) in [(0u64, false), (1, true)] {
+            let passer: Passer = .Look { id: 0, worlds: 1, ignore_my_moon }
+            passes[i] = passer.choose(nets, view, mut cards.rng.Xoshiro256.from_seed(chance_seed))
+            let rng = cards.rng.Xoshiro256.from_seed(chance_seed)
+            assert passes[i] == nets[0].look_pass(view, cards.hearts.highest_pass, 1, ignore_my_moon, mut rng)
+        }
+        if passes[0] != passes[1] { apart += 1 }
+    }
+    assert apart > 0
 }
 
 test "contest: both formats hand every player the nets" {

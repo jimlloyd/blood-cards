@@ -79,9 +79,10 @@ priv fn usage_text() -> str {
       --baseline P                   Baseline player: the same choices
       --pass-dir D                   Passing in --mode contest: hold (default, no passing), left, right or across
       --candidate-pass W             How the candidate picks its three cards: heuristic (default), highest, random,
-                                     careful with any of +queen +tops +voids +hearts +long (see PassCare), or
+                                     careful with any of +queen +tops +voids +hearts +long (see PassCare),
                                      look:N:FILE: a trained net tries every pass in N simulated hands (N >= 1),
-                                     then the better half in twice as many more, and so on
+                                     then the better half in twice as many more, and so on, or
+                                     look-nomoon:N:FILE: the same, scored as if it could never shoot the moon
       --baseline-pass W              How the baseline picks its three cards: the same choices
       --out PREFIX                   Output prefix for --mode data (writes PREFIX.facts/input.safetensors)
       --trials N                     Number of hands/matches/deals to simulate (default: 10000)
@@ -176,9 +177,13 @@ priv fn parse_passer(s: str, mut net_files: Vec<str>) -> cards.contest.Passer fa
     }
     if s.starts_with("look:") {
         let (id, worlds) = parse_net(s, "passer", "look", 1, mut net_files)?
-        return .Look { id, worlds }
+        return .Look { id, worlds, ignore_my_moon: false }
     }
-    let bad = "invalid passer '$s' (expected heuristic, highest, random, look:N:FILE, or careful and any of +queen, +tops, +voids, +hearts, +long)"
+    if s.starts_with("look-nomoon:") {
+        let (id, worlds) = parse_net(s, "passer", "look-nomoon", 1, mut net_files)?
+        return .Look { id, worlds, ignore_my_moon: true }
+    }
+    let bad = "invalid passer '$s' (expected heuristic, highest, random, look:N:FILE, look-nomoon:N:FILE, or careful and any of +queen, +tops, +voids, +hearts, +long)"
     let parts = s.split("+")
     if parts[0] != "careful" {
         fail CliError { msg: bad }
@@ -215,7 +220,10 @@ priv fn format_passer(p: cards.contest.Passer, net_files: [str]) -> str {
             let long = if care.long { "+long" } else { "" }
             "careful${queen}${tops}${voids}${hearts}${long}"
         }
-        .Look { id, worlds } => "look:${worlds}:${net_files[id]}"
+        .Look { id, worlds, ignore_my_moon } => {
+            let name = if ignore_my_moon { "look-nomoon" } else { "look" }
+            "${name}:${worlds}:${net_files[id]}"
+        }
     }
 }
 

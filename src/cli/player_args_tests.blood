@@ -76,7 +76,8 @@ test "players: a look passer is its number of hands and its file, which is numbe
         "--mode", "contest", "--candidate", "net:0:a", "--candidate-pass", "look:2:/d/b:c", "--baseline", "net:0:a",
         "--baseline-pass", "look:1:d", "--pass-dir", "left",
     ])?
-    assert opts.candidate_pass == .Look { id: 1, worlds: 2 } && opts.baseline_pass == .Look { id: 3, worlds: 1 }
+    assert opts.candidate_pass == .Look { id: 1, worlds: 2, ignore_my_moon: false }
+    assert opts.baseline_pass == .Look { id: 3, worlds: 1, ignore_my_moon: false }
     assert opts.net_files == ["a", "/d/b:c", "a", "d"]
     let cfg = cards.contest.ContestConfig { pass_dir: .Left, candidate_pass: opts.candidate_pass, baseline_pass: opts.baseline_pass }
     assert format_passing(cfg, opts.net_files) == " | pass=left, candidate look:2:/d/b:c vs baseline look:1:d"
@@ -84,4 +85,17 @@ test "players: a look passer is its number of hands and its file, which is numbe
         assert passer_refusal(s).contains("look:N:FILE") && passer_refusal(s).contains(s)
     }
     assert passer_refusal("look:18446744073709551616:a").contains("passer parameter overflow")
+}
+
+test "players: a look-nomoon passer is a look passer that ignores its own moon" {
+    let files: Vec<str> = []
+    let without = parse_passer("look-nomoon:2:/d/b:c", mut files)?
+    let with = parse_passer("look:2:/d/b:c", mut files)?
+    assert without == .Look { id: 0, worlds: 2, ignore_my_moon: true }
+    assert with == .Look { id: 1, worlds: 2, ignore_my_moon: false }
+    assert format_passer(without, files) == "look-nomoon:2:/d/b:c" && format_passer(with, files) == "look:2:/d/b:c"
+    for s in ["look-nomoon:", "look-nomoon:5", "look-nomoon:5:", "look-nomoon::a", "look-nomoon:x:a", "look-nomoon:-1:a", "look-nomoon:0:a", "look-nomoon", "look-moon:1:a"] {
+        assert passer_refusal(s).contains("look-nomoon:N:FILE") && passer_refusal(s).contains("'$s'")
+    }
+    assert passer_refusal("look-nomoon:18446744073709551616:a").contains("passer parameter overflow")
 }

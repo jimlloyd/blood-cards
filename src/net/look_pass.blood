@@ -30,6 +30,7 @@ priv fn best_pass(
     others: fn(cards.core.CardSet) -> cards.core.CardSet,
     passes: [cards.core.CardSet],
     worlds: u64,
+    ignore_my_moon: bool,
     mut rng: cards.rng.Xoshiro256,
 ) -> cards.core.CardSet {
     let left: Vec<Tried> = Vec.with_capacity(passes.len())
@@ -51,7 +52,9 @@ priv fn best_pass(
                 all[me.index()] = t.pass
                 let game = start.clone()
                 game.apply_passes_legal(all)
-                t.sum += play_on(net, mut game, me).edge()
+                let out = play_on(net, mut game, me)
+                if ignore_my_moon { out.my_moon = 0.0 }
+                t.sum += out.edge()
             }
         }
         left.sort_by { (a: Tried, b: Tried) -> std.Ordering =>
@@ -70,13 +73,19 @@ priv fn best_pass(
 /// to twice as many new worlds, and so on until one pass is left. An average is over all the worlds a pass has met, and on
 /// a tie the lower set of cards goes first.
 ///
+/// With `ignore_my_moon`, every world is scored as if I had no chance of shooting the moon: the net overestimates that
+/// chance just after a pass. The net still chooses cards with its moon counted. A moon I have really shot is dropped as
+/// well as a guessed one, so such a hand would count as 26 points against me, an edge of -26. From a full hand that can't
+/// come up: I have a choice, and the playing stops, by my fifth card, before anyone can have taken all the points.
+///
 /// For the standard rules, which the net learned.
 pub fn Net.look_pass(
     net: Net,
     view: cards.hearts.PassView,
     others: fn(cards.core.CardSet) -> cards.core.CardSet,
     worlds: u64,
+    ignore_my_moon: bool,
     mut rng: cards.rng.Xoshiro256,
 ) -> cards.core.CardSet requires worlds > 0 {
-    best_pass(net, view, others, all_passes(view.hand), worlds, mut rng)
+    best_pass(net, view, others, all_passes(view.hand), worlds, ignore_my_moon, mut rng)
 }
