@@ -22,6 +22,18 @@ On a machine without a GPU, this gets the smaller CPU build of Torch and install
 uv run --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match --with torch --with safetensors --with numpy --with pytest python -m trainer.train DATA_DIR OUT.safetensors
 ```
 
+## Train on a rented GPU
+
+`tools/train_on_colab.py` rents a GPU on Google Colab, sends the data, trains a net for each data folder and seed, brings the nets home and stops the machine. It needs Google's `colab` command, signed in to an account that can rent one. This would repeat generation 2's 40-world nets, `gen2-w40-s1` and `gen2-w40-s2`:
+
+```
+python3 tools/train_on_colab.py NETS --data gen2-w40 480000 --init gen1-init-s1.safetensors --seeds 1 2 --commit 4c33654
+```
+
+`gen2-w40` is the folder of labels, and `NETS` is where the nets go. The set's 160,000 training deals are numbered from 320,000, so the number after the folder is 480,000: a limit on the deals' numbers, not how many there are. The net is `window12x2`, 512 wide, trained for 37,200 steps, unless you say otherwise. On a T4 that took about five and a half minutes a net.
+
+If the run stops, the same command trains only the nets that are missing. `--help` has the rest, and says what to do when a machine may have been left running.
+
 ## Watch a labelling run
 
 While `--mode data` fills a folder with parts, this reports each one when it's finished:

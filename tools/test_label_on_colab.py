@@ -42,12 +42,14 @@ class Seat:
         for kept in ("calls", "ran", "stopped"):
             (self.home / kept).write_text("")
 
-    def start(self, *more, first=320000, setup="pass", stderr=subprocess.STDOUT):
-        code = f"import sys; sys.path.insert(0, {str(TOOLS)!r}); import label_on_colab as t; " \
-               f"t.QUIET, t.TRYING, t.LATE = .3, 2.5, .3; {setup}; t.main()"
-        fake = ["--colab", str(TOOLS / "fake_colab")]
-        p = subprocess.Popen([sys.executable, "-c", code, str(self.net), str(self.out), str(first), *fake, *SMALL, *more],
-                             env=self.env, stdout=subprocess.PIPE, stderr=stderr, text=True)
+    def start(self, *more, first=320000, **how):
+        return self.command("label_on_colab", self.net, self.out, first, *SMALL, *more, **how)
+
+    def command(self, name, *args, setup="pass", stderr=subprocess.STDOUT):
+        code = f"import sys; sys.path.insert(0, {str(TOOLS)!r}); import colab_machine as t, {name}; " \
+               f"t.QUIET, t.TRYING, t.LATE = .3, 2.5, .3; {setup}; {name}.main()"
+        args = ["--colab", str(TOOLS / "fake_colab"), *map(str, args)]
+        p = subprocess.Popen([sys.executable, "-c", code, *args], env=self.env, stdout=subprocess.PIPE, stderr=stderr, text=True)
         self.started.append(p)
         return p
 
@@ -103,9 +105,8 @@ def too_long(*_):
     raise TimeoutError("this test has run for a minute")
 
 
-@pytest.fixture
-def seat(tmp_path):
-    seat = Seat(tmp_path)
+def watched(seat):
+    """What every test ends with: the machine was stopped, and nothing else was."""
     signal.signal(signal.SIGALRM, too_long)
     signal.alarm(60)
     yield seat
@@ -114,6 +115,11 @@ def seat(tmp_path):
         p.kill()
     seat.only_our_machine_was_stopped()
     assert not seat.rented()
+
+
+@pytest.fixture
+def seat(tmp_path):
+    yield from watched(Seat(tmp_path))
 
 
 def test_a_whole_run_and_then_the_same_again(seat):
@@ -234,6 +240,16 @@ def test_a_machine_from_an_earlier_run_is_named(seat):
     seat.plan(others={"[labels-old] m-s-old | Hardware: V5E1": 1, "[mine] m-s-mine | Hardware: V5E1": 1})
     code, said = seat.run()
     assert code == 0 and seat.whole() and said.count("WARNING") == 1 and "stop -s labels-old" in said
+
+
+def test_a_machine_that_trains_nets_is_known_too(seat):
+    """It's named at the start, and the alarm of an earlier run stays, for it may be about that machine."""
+    seat.plan(others={"[?] m-s-who | Hardware: V5E1": 3})
+    assert seat.run()[0] == 1 and seat.alarm()
+    (seat.out / "val.facts.safetensors").unlink()
+    seat.plan(others={"[nets-old] m-s-nets | Hardware: T4": 1})
+    code, said = seat.run()
+    assert code == 0 and seat.whole() and "stop -s nets-old" in said and seat.alarm() and seat.stops("nets-old") == 0
 
 
 def test_one_unreadable_list_does_not_cost_a_machine(seat):

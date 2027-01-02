@@ -1,0 +1,6 @@
+#!/bin/sh
+# python3 on fake_colab's machine: it hands the trainer to fake_colab, and runs anything else for real.
+case " $* " in
+*" trainer.train "*) exec "$REAL_PYTHON" "$FAKE_COLAB/machine/fakes/trainer" "$@" ;;
+*) exec "$REAL_PYTHON" "$@" ;;
+esac
