@@ -6,10 +6,11 @@ namespace cards.net
 /// The ways of choosing a card that are compared.
 pub const CHOICE_WAYS: u64 = 9
 
-/// One position: how many cards had been played, how many cards were legal, the card each way chose, and what each of
+/// One position: how many cards had been played, how many choices the four players had in that hand, how many cards were legal, the card each way chose, and what each of
 /// those cards is worth, by hands dealt afresh and played to the end.
 pub struct Choices {
     pub played: u64
+    pub choices: u64
     pub legal: u64
     pub card: [u64; 9]
     pub worth: [f64; 9]
@@ -89,21 +90,34 @@ priv fn with_moons(base: [Outcome; 13], moons: [Outcome; 13], both: bool) -> [Ou
     out
 }
 
-/// One position from deal `deal_no` with the net in every seat: the first choice after a random number of cards. None if
-/// there is no choice after that. The ways: 0 the net alone; then, with `worlds` hands, 1 today's labels, 2 my moon from
+/// One position from deal `deal_no` with the net in every seat: one of the hand's choices, each
+/// as likely. None if there are none. The ways: 0 the net alone; then, with `worlds` hands, 1 today's labels, 2 my moon from
 /// hands played to the end, 3 both moons, 4 both moons from a fifth of the hands, 5 everything; then, with five times as
 /// many, 6 today's, 7 both moons, 8 everything. `judges` more hands say what each chosen card is worth.
 pub fn label_choices(net: Net, seed: u64, deal_no: u64, worlds: u64, judges: u64) -> Option<Choices> {
     let rng = cards.rng.Xoshiro256.from_stream(seed, deal_no)
     let game = cards.hearts.HeartsState.single_hand(cards.deal.Deal4.random_fast(mut rng), cards.hearts.HeartsRules.standard())
-    let at: u64 = 4 + rng.below_u64(48)
+    // The net plays the same way each time, so a first pass counts the choices, and one is taken, each as likely.
+    let choices: u64 = 0
+    let first = game.clone()
+    while first.phase == .Playing {
+        let legal = first.legal_moves()
+        let next = legal.lowest() ?? cards.core.TWO_OF_CLUBS
+        if legal.len() >= 2 {
+            choices += 1
+            next = net.choose(first.observation(first.current_seat()), legal)
+        }
+        first.apply_play_legal(next)
+    }
+    if choices == 0 { return .None }
+    let skip: u64 = rng.below_u64(choices)
     let played: u64 = 0
     while game.phase == .Playing {
         let legal = game.legal_moves()
         let next = legal.lowest() ?? cards.core.TWO_OF_CLUBS
         if legal.len() >= 2 {
             let view = game.observation(game.current_seat())
-            if played >= at {
+            if skip == 0 {
                 let rows = legal.len().to_u64()
                 let few = look_both(net, view, legal, worlds, mut rng)
                 let many = look_both(net, view, legal, 5 * worlds, mut rng)
@@ -119,13 +133,14 @@ pub fn label_choices(net: Net, seed: u64, deal_no: u64, worlds: u64, judges: u64
                     best_row(many.ended, rows),
                 ]
                 let worth = judge(net, view, legal, row, judges, mut rng)
-                let out = Choices { played, legal: rows, card: [0; 9], worth: [0.0; 9] }
+                let out = Choices { played, choices, legal: rows, card: [0; 9], worth: [0.0; 9] }
                 for w in 0..CHOICE_WAYS {
                     out.card[w] = card_at(legal, row[w]).index().to_u64()
                     out.worth[w] = worth[row[w]]
                 }
                 return .Some(out)
             }
+            skip -= 1
             next = net.choose(view, legal)
         }
         game.apply_play_legal(next)
