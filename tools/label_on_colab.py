@@ -6,6 +6,11 @@ It rents the machine, builds the labeller there, labels val, test, train0, train
 as it's finished, and stops the machine however the run ends. When Colab takes a machine back, it asks for another and
 carries on. It needs Google's `colab` command, signed in. The same command again carries on from the parts already in OUT.
 
+Colab may grant a machine although it answered a request with an error. It then has no name here. If a v5e-1 like that comes
+during the run, the run ends and says how to stop it, because somebody else may have opened it. With --only-us it's ours: the
+run stops it and carries on. After a request that got no clear answer, the run looks for such a machine for five minutes
+before it says "stopped". One that comes later than that isn't seen.
+
 If a machine may have been left running, the run says so, here and in OUT/MACHINE-MAY-BE-RUNNING.txt, with the command that
 stops it. It tries to stop it for an hour first, and ctrl-C doesn't end that. Only `kill -9`, or this computer going to
 sleep or off, can leave one without a word: then look at `colab sessions`. That says "No active sessions found" and exits 0
@@ -34,7 +39,8 @@ FACTS, INPUT = ".facts.safetensors", ".input.safetensors"
 VAL, TEST = 800000, 900000      # their first deals
 SILENCE = 600                   # give up when the machine hasn't answered for this many seconds
 SIGNALS = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM]
-REFUSALS = "Allocation refused|Backend rejected|Backend returned HTTP 503"      # `new` got an answer, and it was no
+REFUSALS = "Allocation refused|Backend rejected"      # `new` got an answer, and it was no
+LATE = 300                      # seconds after any other failed `new` in which its machine may still come
 OURS, ALARM = "labels-", "MACHINE-MAY-BE-RUNNING.txt"
 QUIET, TRYING = 180, 3600       # seconds of trying to stop a machine: before the alarm, and in all
 LIMITS = {"new": 1200, "upload": 900, "download": 900}      # seconds for one colab command; 120 for the others
@@ -110,6 +116,8 @@ def arguments():
     p.add_argument("--commit", default="HEAD", help="the blood-cards commit to build (default: this checkout's)")
     p.add_argument("--colab", default="colab", help="the colab command (default: colab)")
     p.add_argument("--wait", type=float, default=120, help="minutes to keep asking for each machine (default: 120)")
+    p.add_argument("--only-us", action="store_true", help="nobody else opens machines on this account, and no other run of this "
+                   "is going: stop any v5e-1 with no name that comes during the run, and carry on")
     p.add_argument("--hours", type=float, default=10, help="stop everything after this long (default: 10)")
     p.add_argument("--every", type=float, default=30, help="seconds between looks at the machine (default: 30)")
     a = p.parse_args()
@@ -174,12 +182,14 @@ def interruptible():
 class Machine:
     """One rented machine, by a name no other session has."""
 
-    def __init__(self, colab, every, out, before=()):
+    def __init__(self, colab, every, out, before=(), only_us=False):
         self.colab, self.every, self.out = colab, every, out
         self.before = before    # the account's machines before the run first asked for one
         self.name = OURS + secrets.token_hex(3)
         self.endpoint = None    # the name Colab itself gives it, once a list has shown it
-        self.unanswered = False     # has a request got no answer, and none since got a machine?
+        self.only_us = only_us  # is every unexplained machine ours?
+        self.strays = {}        # those machines, as {endpoint: how often we've tried to stop it}
+        self.unanswered_until = 0   # when a request that got no clear answer can't bring a machine any more
 
     def run(self, command, *args):
         """One colab command, as (did it work, what it said). A ctrl-C in the terminal doesn't reach it."""
@@ -196,16 +206,39 @@ class Machine:
         ok, said = self.run("sessions")
         found = re.findall(r"^\[(.+?)\] (\S+) \| Hardware: (\S+)", said, re.M)
         self.endpoint = next((endpoint for name, endpoint, _ in found if ok and name == self.name), self.endpoint)
-        return {endpoint: (name, hardware) for name, endpoint, hardware in found} if ok else None
+        if not ok:
+            return None
+        machines = {endpoint: (name, hardware) for name, endpoint, hardware in found}
+        if self.only_us:
+            strays = {e: self.strays.get(e, 0) for e in self.unexplained(machines)}
+            for e in [e for e in strays if e not in self.strays]:
+                self.note(f"{e}, a v5e-1 with no name, came during the run, so it's ours and will be stopped")
+            for e in [e for e in self.strays if e not in strays]:
+                self.note(f"{e} is gone from the account's list")
+            self.strays = strays
+        return machines
+
+    def note(self, text):
+        """For where a closed output mustn't keep us from stopping a machine."""
+        with contextlib.suppress(OSError):
+            say(text)
 
     def ours(self, machines):
-        return [e for e, (name, _) in machines.items() if e == self.endpoint or name == self.name]
+        return [e for e, (name, _) in machines.items() if e == self.endpoint or name == self.name or e in self.strays]
 
     def unexplained(self, machines):
         """The v5e-1s that came during the run and have no name here. Each may be ours, from a request whose answer was
         lost, or may have been opened by hand."""
         return [e for e, (name, hardware) in machines.items()
                 if e not in self.before and e != self.endpoint and name == "?" and hardware == "V5E1"]
+
+    def stop_strays(self):
+        """Try once to stop each stray. The next list shows whether it's gone."""
+        for endpoint in self.strays:
+            if self.strays[endpoint] == 5:
+                sys.exit("FAILED: a v5e-1 with no name is still there after 5 tries to stop it, and we won't rent a second")
+            self.strays[endpoint] += 1
+            self.run("stop", "-s", endpoint)
 
     def rent(self, minutes):
         until, times, last = time.monotonic() + minutes * 60, 0, ""
@@ -214,11 +247,14 @@ class Machine:
             machines = self.listed()
             if machines is None:
                 say("can't list the account's machines, so not asking for one yet")
+            elif self.strays:
+                self.stop_strays()
             elif self.unexplained(machines):
                 sys.exit("FAILED: a v5e-1 with no name has appeared, and we won't rent a second")
             else:
                 ok, said = self.run("new", "-s", self.name, "--tpu", "v5e1")
-                self.unanswered = not ok and (self.unanswered or not re.search(REFUSALS, said))
+                if not ok and not re.search(REFUSALS, said):
+                    self.unanswered_until = time.monotonic() + LATE
                 self.listed()
                 if ok:
                     return say(f"got one: {self.name}, {self.endpoint or 'but the list of machines failed'}")
@@ -255,28 +291,35 @@ class Machine:
             f.flush()
             return self.insist("exec", "-f", f.name, "--timeout", "60")
 
-    def give_back(self):
-        """Stop the machine, and look whether anything that may be ours is still listed. The endpoint is for when the tool
-        has forgotten our name. Nothing is printed before the stop: ctrl-C also ends a `tee` that reads this, and then
-        printing is an error."""
-        began, name, alarmed = time.monotonic(), self.name, False
+    def stop_ours(self):
+        """Stop the machine and any strays. Gives the endpoints that may still be ours, and the last list. The endpoint is for
+        when the tool has forgotten our name."""
+        began, names, alarmed = time.monotonic(), [self.name, *self.strays], False
         while True:
-            self.run("stop", "-s", name)
+            for name in names:
+                self.run("stop", "-s", name)
             machines, spent = self.listed(), time.monotonic() - began
-            if machines is not None and not self.ours(machines) or spent > TRYING:
-                break
-            name = self.endpoint or self.name
+            names = [self.endpoint or self.name, *self.strays] if machines is None else self.ours(machines)
+            if not names or spent > TRYING:
+                return names + [e for e in self.unexplained(machines or {}) if e not in names], machines
             if spent > QUIET and not alarmed:
-                self.alarm([name], f"Still trying to stop it, for up to {TRYING / 60:.0f} minutes in all.")
+                self.alarm(names, f"Still trying to stop it, for up to {TRYING / 60:.0f} minutes in all.")
                 alarmed = True
             time.sleep(self.every)
-        left = [name] if machines is None else self.ours(machines) + self.unexplained(machines)
+
+    def give_back(self):
+        """Stop what's ours, and look whether anything that may be ours is still listed, or still comes. Nothing is said before
+        the stop: ctrl-C also ends a `tee` that reads this, and then printing is an error."""
+        left, machines = self.stop_ours()
+        seconds = self.unanswered_until - time.monotonic()
+        if not left and seconds > 0:
+            self.note(f"a request got no clear answer, so a machine may still come: looking for {seconds:.0f} more seconds "
+                      "(ctrl-C waits for that)")
+        while not left and time.monotonic() < self.unanswered_until:
+            time.sleep(self.every)
+            left, machines = self.stop_ours()
         if left:
             self.alarm(left)
-            return False
-        if self.unanswered:
-            self.shout("A REQUEST GOT NO ANSWER, SO COLAB MAY STILL GRANT A MACHINE, AND THAT COSTS MONEY\n"
-                       f"Nothing of ours is listed now. In a few minutes, look again with: {self.colab} sessions")
             return False
         # An earlier alarm can be about any v5e-1 without a name, or with one of our names.
         if not any(hardware == "V5E1" and (name == "?" or name.startswith(OURS)) for name, hardware in machines.values()):
@@ -330,6 +373,9 @@ def label(machine, net, work, todo, out):
     machine.execute(START.format(work=work))
     tries, shown = collections.Counter(), 0
     while todo:
+        if machine.strays or machine.only_us and time.monotonic() < machine.unanswered_until:
+            machine.listed()
+            machine.stop_strays()
         status = json.loads(re.search("^STATUS (.*)", machine.execute(LOOK), re.M)[1])
         log = status["log"].splitlines()
         for line in log[shown:]:
@@ -363,7 +409,7 @@ def label_all(a, settings, todo):
     while True:
         with interruptible():
             pass    # a signal may have come while the last machine was stopped
-        machine, had = Machine(a.colab, a.every, a.out, before), len(todo)
+        machine, had = Machine(a.colab, a.every, a.out, before, a.only_us), len(todo)
         work = WORK.format(net=settings["net_sha256"], repo=REPO, commit=settings["commit"], seed=a.seed,
                            parts="\n".join(" ".join(map(str, p)) for p in todo))
         try:

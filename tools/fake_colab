@@ -4,8 +4,8 @@ links to it. Each machine gets a new one, so that what a dead one was still doin
 
 It answers as the real one does: a lost connection or an error on the machine is exit code 1, and a machine is listed by
 name only while the tool remembers it. $FAKE_COLAB/plan.json says what goes wrong: {"new 1": "refuse"} refuses the first
-`new`, and {"others": {LINE: 3}} has LINE in the account's list from the third `sessions` on. Every call is a line in
-$FAKE_COLAB/calls.
+`new`, and {"others": {LINE: 3}} has LINE in the account's list from the third `sessions` on, until its endpoint is stopped.
+Every call is a line in $FAKE_COLAB/calls.
 
 On the machine, the same file is also curl, apt-get, sha256sum, blood and the labeller, by the name it's called with.
 Each of them adds its command line to $FAKE_COLAB/ran. $FAKE_CARDS is a real labeller to use in place of that one.
@@ -74,25 +74,33 @@ def here(path):
     return path.replace("/content", str(MACHINE.resolve()))
 
 
+def others(count):
+    """The other machines in the account's list, at this many `sessions`."""
+    stopped = (HOME / "stopped").read_text().split()
+    return [line for line, since in PLAN.get("others", {}).items() if count >= since and line.split()[1] not in stopped]
+
+
 def tool():
     with open(HOME / "calls", "a+") as f:
         f.write(json.dumps(ARGS) + "\n")
         f.seek(0)
-        count = sum(json.loads(line)[0] == ARGS[0] for line in f)
+        commands = [json.loads(line)[0] for line in f]
+    count = commands.count(ARGS[0])
     command, wrong = ARGS[0], PLAN.get(f"{ARGS[0]} {count}")
     session = SESSION.read_text() if SESSION.exists() else None
     if wrong == "fail":
         sys.exit("RuntimeError: Connection was lost.")
     if command == "sessions":
         lines = [f"[{session}] m-s-fake | Hardware: V5E1"] if session else []
-        lines += [line for line, since in PLAN.get("others", {}).items() if count >= since]
+        lines += others(count)
         print("\n".join(f"{line} | Shape: Standard | Variant: TPU" for line in lines)
               or "[colab] No active sessions found on server.")
     elif command == "new":
         print(f"[colab] Creating session '{option('-s')}'...", flush=True)
-        if wrong in ("refuse", "504"):
-            code = 503 if wrong == "refuse" else 504
-            sys.exit(f"[colab] Backend returned HTTP {code} while allocating V5E1. If this is a new account, open Colab once.")
+        if wrong == "refuse":
+            sys.exit("[colab] Allocation refused (precondition failed). This can mean too many active sessions.")
+        if wrong in ("502", "503", "504"):
+            sys.exit(f"[colab] Backend returned HTTP {wrong} while allocating V5E1. If this is a new account, open Colab once.")
         if wrong == "no answer":
             sys.exit("[colab] Allocation request for V5E1 timed out.")
         rent("?")
@@ -100,6 +108,11 @@ def tool():
         if wrong == "lose":
             sys.exit("[colab] Allocation request for V5E1 timed out.")
         SESSION.write_text(option("-s"))
+    elif command == "stop" and wrong == "ignore":
+        print("[colab] Session terminated.")
+    elif command == "stop" and option("-s") in [line.split()[1] for line in others(commands.count("sessions"))]:
+        with open(HOME / "stopped", "a") as f:
+            f.write(option("-s") + "\n")
     elif command == "stop":
         if session is None or option("-s") not in (session, "m-s-fake"):
             sys.exit("[colab] Session not found.")
