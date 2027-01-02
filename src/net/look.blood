@@ -112,5 +112,12 @@ pub fn Net.look_choose(
     mut rng: cards.rng.Xoshiro256,
 ) -> cards.core.Card {
     if worlds == 0 || legal.len() < 2 { return net.choose(view, legal) }
+    // Trial (#23): 100,000 and more means N - 100,000 hands with both moons from hands played to the end; 200,000 and more,
+    // N - 200,000 hands with everything from hands played to the end.
+    if worlds > 200_000 { return card_at(legal, best_row(look_both(net, view, legal, worlds - 200_000, mut rng).ended, legal.len().to_u64())) }
+    if worlds > 100_000 {
+        let l = look_both(net, view, legal, worlds - 100_000, mut rng)
+        return card_at(legal, best_row(with_moons(l.stopped, l.ended, true), legal.len().to_u64()))
+    }
     card_at(legal, best_row(net.look_ahead(view, legal, worlds, mut rng), legal.len().to_u64()))
 }
