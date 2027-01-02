@@ -26,6 +26,7 @@ class Seat:
 
     def __init__(self, folder):
         self.home, self.net, self.out = folder, folder / "net.safetensors", folder / "out"
+        self.started = []
         self.net.write_text("a net")
         self.env = {**os.environ, "FAKE_COLAB": str(folder)}
         self.on_github(TOOLS.parent)
@@ -38,15 +39,17 @@ class Seat:
         """What goes wrong from here on. The calls so far are checked and forgotten."""
         self.only_our_machine_was_stopped()
         (self.home / "plan.json").write_text(json.dumps({k.replace("_", " "): v for k, v in wrong.items()}))
-        (self.home / "calls").write_text("")
-        (self.home / "ran").write_text("")
+        for kept in ("calls", "ran", "stopped"):
+            (self.home / kept).write_text("")
 
     def start(self, *more, first=320000, setup="pass", stderr=subprocess.STDOUT):
         code = f"import sys; sys.path.insert(0, {str(TOOLS)!r}); import label_on_colab as t; " \
-               f"t.QUIET, t.TRYING = .3, 2.5; {setup}; t.main()"
+               f"t.QUIET, t.TRYING, t.LATE = .3, 2.5, .3; {setup}; t.main()"
         fake = ["--colab", str(TOOLS / "fake_colab")]
-        return subprocess.Popen([sys.executable, "-c", code, str(self.net), str(self.out), str(first), *fake, *SMALL, *more],
-                                env=self.env, stdout=subprocess.PIPE, stderr=stderr, text=True)
+        p = subprocess.Popen([sys.executable, "-c", code, str(self.net), str(self.out), str(first), *fake, *SMALL, *more],
+                             env=self.env, stdout=subprocess.PIPE, stderr=stderr, text=True)
+        self.started.append(p)
+        return p
 
     def run(self, *more, **how):
         """The exit code, and everything it printed."""
@@ -63,9 +66,10 @@ class Seat:
         return [c for c in map(json.loads, lines) if command in ("", c[0])]
 
     def only_our_machine_was_stopped(self):
+        """Or a stray: the tests call those m-s-stray, and nothing else."""
         names = [c[2] for c in self.calls("new")]
         for command in self.calls("stop"):
-            assert command in [["stop", "-s", name] for name in [*names, "m-s-fake"]]
+            assert command in [["stop", "-s", name] for name in [*names, "m-s-fake", "m-s-stray", "m-s-stray2"]]
 
     def ran(self, *words):
         """How many commands with these words the machines ran."""
@@ -77,6 +81,9 @@ class Seat:
     def parts(self):
         facts, inputs = ({f.name.split(".")[0] for f in self.out.glob(f"*.{kind}.safetensors")} for kind in ("facts", "input"))
         return sorted(facts & inputs)
+
+    def stops(self, endpoint):
+        return self.calls("stop").count(["stop", "-s", endpoint])
 
     def alarm(self):
         file = self.out / "MACHINE-MAY-BE-RUNNING.txt"
@@ -92,10 +99,19 @@ class Seat:
         return {f.name: json.loads(f.read_text()) for f in self.out.iterdir() if f.suffix not in (".json", ".txt")} == files
 
 
+def too_long(*_):
+    raise TimeoutError("this test has run for a minute")
+
+
 @pytest.fixture
 def seat(tmp_path):
     seat = Seat(tmp_path)
+    signal.signal(signal.SIGALRM, too_long)
+    signal.alarm(60)
     yield seat
+    signal.alarm(0)
+    for p in seat.started:
+        p.kill()
     seat.only_our_machine_was_stopped()
     assert not seat.rented()
 
@@ -135,7 +151,7 @@ def test_refused_and_then_given_a_machine(seat):
 
 def test_a_long_wait_does_not_fill_the_log(seat):
     """A line for the first refusal, for each new reason, and for every tenth."""
-    seat.plan(**{f"new_{i}": "refuse" for i in range(1, 12)}, new_12="504")
+    seat.plan(**{f"new_{i}": "503" for i in range(1, 12)}, new_12="504")
     code, said = seat.run()
     lines = [line.split(" ", 1)[1] for line in said.splitlines() if "refused" in line]
     why = "last: [colab] Backend returned HTTP 50{} while allocating V5E1"
@@ -259,22 +275,143 @@ def test_the_endpoint_is_learned_from_a_later_list(seat):
     assert code == 0 and seat.whole() and ["stop", "-s", "m-s-fake"] in seat.calls("stop")
 
 
-def test_no_answer_and_no_machine_yet(seat):
-    """Colab may still grant one. A plain refusal is no reason to warn."""
-    seat.plan(new_1="no answer")
-    code, said = seat.run("--wait", "0")
-    assert code == 1 and "In a few minutes, look again" in said and "stopped:" not in said
+@pytest.mark.parametrize("answer", ["no answer", "502", "503", "504"])
+def test_no_clear_answer_and_no_machine_yet(seat, answer):
+    """Colab may still grant one, so the run looks for a while before it says that all is well."""
+    seat.plan(new_1=answer)
+    began = time.monotonic()
+    code, said = seat.run("--wait", "0", setup="t.LATE = 3")
+    assert code == 1 and "no v5e-1 in 0 minutes" in said and time.monotonic() - began > 3
+    assert said.index("a machine may still come") < said.index("stopped:") and "!!!" not in said and seat.alarm() == ""
+    assert len(seat.calls("new")) == 1 and seat.calls()[-1] == ["sessions"] and len(seat.calls("sessions")) > 5
+
+
+def test_a_plain_refusal_needs_no_second_look(seat):
     seat.plan(new_1="refuse")
-    code, said = seat.run("--wait", "0")
-    assert code == 1 and "!!!" not in said and "stopped:" in said
-    for no_answer in ("no answer", "504"):
-        seat.plan(new_1=no_answer, **{f"new_{i}": "refuse" for i in range(2, 99)})
-        code, said = seat.run("--wait", "0.01")
-        assert code == 1 and len(seat.calls("new")) > 1 and "look again" in said and "stopped:" not in said
-    assert "look again" in seat.alarm()
-    seat.plan(new_1="no answer")
+    code, said = seat.run("--wait", "0", setup="t.LATE = 99")
+    assert code == 1 and "may still come" not in said and "!!!" not in said and "stopped:" in said
+
+
+def test_a_refusal_does_not_answer_an_earlier_request(seat):
+    seat.plan(new_1="503", **{f"new_{i}": "refuse" for i in range(2, 99)})
+    code, said = seat.run("--wait", "0.01", setup="t.LATE = 4")
+    assert code == 1 and len(seat.calls("new")) > 1 and "may still come" in said and "stopped:" in said
+
+
+def test_a_long_spell_of_503_ends_cleanly(seat):
+    seat.plan(**{f"new_{i}": "503" for i in range(1, 99)})
+    code, said = seat.run("--only-us", "--wait", "0.02")
+    assert code == 1 and "no v5e-1 in 0.02 minutes" in said and len(seat.calls("new")) > 1
+    assert "stopped:" in said and "!!!" not in said and seat.alarm() == ""
+
+
+STRAY, SECOND = "[?] m-s-stray | Hardware: V5E1", "[?] m-s-stray2 | Hardware: V5E1"
+
+
+def test_a_stray_is_stopped_and_the_run_finishes(seat):
+    """Colab answers 503 and grants a machine all the same. No other is asked for until that one is gone."""
+    seat.plan(new_1="503", others={STRAY: 3})
+    code, said = seat.run("--only-us")
+    assert code == 0 and seat.whole() and "!!!" not in said and seat.alarm() == ""
+    assert said.index("m-s-stray, a v5e-1 with no name") < said.index("m-s-stray is gone") < said.index("got one")
+    assert [c[0] for c in seat.calls()[:7]] == ["sessions", "sessions", "new", "sessions", "sessions", "stop", "sessions"]
+    assert seat.stops("m-s-stray") == 1 and len(seat.calls("new")) == 2
+
+
+def test_a_lost_answer_is_a_stray_too(seat):
+    """Here the fake has the machine itself, and can't give a second one before the first is stopped."""
+    seat.plan(new_1="lose", new_2="lose")
+    code, said = seat.run("--only-us")
+    assert code == 0 and seat.whole() and seat.stops("m-s-fake") == 2 and len(seat.calls("new")) == 3
+
+
+@pytest.mark.parametrize("second", [3, 6], ids=["at once", "one after the other"])
+def test_two_strays(seat, second):
+    seat.plan(new_1="503", new_2="503", others={STRAY: 3, SECOND: second})
+    code, said = seat.run("--only-us")
+    assert code == 0 and seat.whole() and said.count("is gone from the account's list") == 2
+    assert seat.stops("m-s-stray") == seat.stops("m-s-stray2") == 1 and len(seat.calls("new")) == 3
+
+
+def test_strays_do_not_make_the_wait_longer(seat):
+    """Every request brings one. The last is stopped twice when the wait runs out before a list has shown that it's gone."""
+    seat.plan(**{f"new_{i}": "lose" for i in range(1, 99)})
+    code, said = seat.run("--only-us", "--wait", "0.03")
+    assert code == 1 and "no v5e-1 in 0.03 minutes" in said and "stopped:" in said and "!!!" not in said
+    assert 1 < len(seat.calls("new")) < 20 and seat.stops("m-s-fake") - len(seat.calls("new")) in (0, 1)
+
+
+@pytest.mark.parametrize("more, code, stops", [(["--only-us"], 1, 1), ([], 1, 0)], ids=["ours", "as far as we know"])
+def test_a_stray_after_the_wait_has_run_out(seat, more, code, stops):
+    """The first list after the last request, and the first one after the stop, don't have it yet."""
+    seat.plan(new_1="503", others={STRAY: 6})
+    got, said = seat.run("--wait", "0", *more, setup="t.LATE = 4")
+    assert got == code and "no v5e-1 in 0 minutes" in said and seat.stops("m-s-stray") == stops
+    assert ("m-s-stray is gone" in said and "stopped:" in said) == bool(stops)
+    assert ("MAY STILL BE RUNNING" in said and "stop -s m-s-stray\n" in seat.alarm()) != bool(stops)
+
+
+@pytest.mark.parametrize("how", ["fail", "ignore"])
+def test_a_stray_that_will_not_stop(seat, how):
+    """The stop is an error, or it says that it worked and the list has the machine still."""
+    seat.plan(new_1="503", others={STRAY: 3}, **{f"stop_{i}": how for i in range(1, 99)})
+    code, said = seat.run("--only-us")
+    assert code == 1 and len(seat.calls("new")) == 1 and "we won't rent a second" in said and "stopped:" not in said
+    assert "MAY STILL BE RUNNING" in said and "is gone" not in said
+    assert seat.alarm().count("stop -s m-s-stray\n") == 2 and "stop -s labels-" not in seat.alarm()
+
+
+def test_a_stray_that_stops_at_the_third_try(seat):
+    seat.plan(new_1="503", others={STRAY: 3}, stop_1="fail", stop_2="ignore")
+    code, said = seat.run("--only-us")
+    assert code == 0 and seat.whole() and seat.stops("m-s-stray") == 3 and said.count("no name, came") == 1
+
+
+def test_a_stray_is_not_forgotten_when_the_list_fails(seat):
+    seat.plan(new_1="503", others={STRAY: 3}, **{f"sessions_{i}": "fail" for i in range(4, 99)})
+    code, said = seat.run("--only-us", "--wait", "0")
+    assert code == 1 and seat.stops("m-s-stray") and "stop -s m-s-stray\n" in seat.alarm()
+
+
+def test_a_stray_beside_a_machine_that_works(seat):
+    """It comes after the next request was granted, and is stopped before the labelling is done."""
+    seat.plan(new_1="503", others={STRAY: 6}, seconds=.3)
+    code, said = seat.run("--only-us", setup="t.LATE = 9")
+    assert code == 0 and seat.whole() and len(seat.calls("new")) == 2
+    assert said.index("got one") < said.index("m-s-stray is gone") < said.index("train2 is here")
+
+
+def test_a_stray_at_the_end_of_a_good_run(seat):
+    """Nothing was unanswered, so it's first seen when the machine is given back."""
+    seat.plan(others={STRAY: 4})
+    code, said = seat.run("--only-us")
+    assert code == 0 and seat.whole() and seat.stops("m-s-stray") == 1
+    assert said.index("train2 is here") < said.index("m-s-stray is gone") < said.index("stopped:")
+
+
+def test_a_stray_and_nobody_reading(seat):
+    """A closed output is no reason to leave it running."""
+    seat.plan(new_1="lose", new_seconds=1)
+    p = seat.start("--only-us")
+    while not seat.rented():
+        time.sleep(.01)
+    p.stdout.close()
+    p.send_signal(signal.SIGINT)
+    assert p.wait(timeout=20) and seat.stops("m-s-fake") and not seat.rented()
+
+
+def test_without_the_flag_a_stray_is_left_and_named(seat):
+    seat.plan(new_1="503", others={STRAY: 3})
     code, said = seat.run()
-    assert code == 0 and "stopped:" in said and seat.alarm() == ""
+    assert code == 1 and "a v5e-1 with no name has appeared, and we won't rent a second" in said and "stopped:" not in said
+    assert len(seat.calls("new")) == 1 and seat.stops("m-s-stray") == 0 and "stop -s m-s-stray\n" in seat.alarm()
+
+
+def test_a_failed_write_of_the_alarm_does_not_end_the_run(seat):
+    seat.plan(**{f"stop_{i}": "fail" for i in range(1, 18)})
+    code, said = seat.run(setup="t.TRYING, t.ALARM = 30, 'no such folder/alarm.txt'")
+    assert code == 0 and seat.whole() and not seat.rented()
+    assert said.count("MAY STILL BE RUNNING") == 1 and "stopped:" in said and "Traceback" not in said
 
 
 def test_no_second_machine_beside_a_nameless_one(seat):
@@ -300,15 +437,16 @@ def test_a_nameless_machine_that_came_during_a_good_run(seat):
     assert "stop -s m-s-who" in said and "stop -s m-s-fake" not in said
 
 
+@pytest.mark.parametrize("more", [[], ["--only-us"]], ids=["", "only us"])
 @pytest.mark.parametrize("line, since", [
     ("[?] m-s-jim | Hardware: V5E1", 1),
     ("[?] m-s-jim | Hardware: T4", 2),
     ("[other] m-s-jim | Hardware: V5E1", 2),
 ], ids=["there before", "another kind", "another session of the tool"])
-def test_machines_that_are_not_ours_are_no_alarm(seat, line, since):
-    seat.plan(new_1="refuse", others={line: since})
-    code, said = seat.run()
-    assert code == 0 and seat.whole() and "m-s-jim" not in said
+def test_machines_that_are_not_ours_are_left_alone(seat, line, since, more):
+    seat.plan(new_1="503", others={line: since})
+    code, said = seat.run(*more)
+    assert code == 0 and seat.whole() and "m-s-jim" not in said and seat.stops("m-s-jim") == 0
 
 
 def test_lost_connections(seat):
