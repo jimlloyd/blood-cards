@@ -1,0 +1,166 @@
+namespace cards.net
+
+// Trial code for rheged-project/blood-cards#23, not for merging: do labels with the moons from hands played to the end
+// choose better cards than today's?
+
+/// The ways of choosing a card that are compared.
+pub const CHOICE_WAYS: u64 = 9
+
+/// One position: how many cards had been played, how many cards were legal, the card each way chose, and what each of
+/// those cards is worth, by hands dealt afresh and played to the end.
+pub struct Choices {
+    pub played: u64
+    pub legal: u64
+    pub card: [u64; 9]
+    pub worth: [f64; 9]
+}
+
+/// The net plays every seat to the end of the hand.
+priv fn to_the_end(net: Net, start: cards.hearts.HeartsState, me: cards.core.Seat) -> Outcome {
+    let game = start.clone()
+    while game.phase == .Playing {
+        let legal = game.legal_moves()
+        let next = legal.lowest() ?? cards.core.TWO_OF_CLUBS
+        if legal.len() >= 2 { next = net.choose(game.observation(game.current_seat()), legal) }
+        game.apply_play_legal(next)
+    }
+    settled(Outcome {}, game, me)
+}
+
+priv fn add(mut to: Outcome, o: Outcome) {
+    to.hearts += o.hearts
+    to.queen += o.queen
+    to.trick += o.trick
+    to.my_moon += o.my_moon
+    to.other_moon += o.other_moon
+}
+
+priv fn over(o: Outcome, n: u64) -> Outcome {
+    let k = n.to_f64()
+    Outcome { hearts: o.hearts / k, queen: o.queen / k, trick: o.trick / k, my_moon: o.my_moon / k, other_moon: o.other_moon / k }
+}
+
+/// Averages over the same hands: stopped as today's labels are, played to the end, and the first fifth played to the end.
+priv struct Looked {
+    stopped: [Outcome; 13]
+    ended: [Outcome; 13]
+    fifth: [Outcome; 13]
+}
+
+priv fn look_both(net: Net, view: cards.hearts.HeartsView, legal: cards.core.CardSet, worlds: u64, mut rng: cards.rng.Xoshiro256) -> Looked {
+    let out = Looked { stopped: [Outcome {}; 13], ended: [Outcome {}; 13], fifth: [Outcome {}; 13] }
+    let space = view.undetermined_space()
+    let count = space.count_u64()
+    let every = count <= worlds
+    let n = if every { count } else { worlds }
+    let few = if every { count } else { worlds / 5 }
+    for id in 0..n {
+        let hands = if every { space.unrank_u64_unchecked(id) } else {
+            let (h, _) = space.sample(mut rng)
+            h
+        }
+        let world = view.world(hands, mut rng)
+        let scan = legal
+        for row in 0..13u64 {
+            let card = scan.pop_lowest() ?? break
+            let game = world.clone()
+            game.apply_play_legal(card)
+            add(mut out.stopped[row], follow(net, game, view.seat, card))
+            let e = to_the_end(net, game, view.seat)
+            add(mut out.ended[row], e)
+            if id < few { add(mut out.fifth[row], e) }
+        }
+    }
+    for row in 0..13u64 {
+        out.stopped[row] = over(out.stopped[row], n)
+        out.ended[row] = over(out.ended[row], n)
+        out.fifth[row] = over(out.fifth[row], few)
+    }
+    out
+}
+
+/// `base`, with my moon from `moons`, and another's too if `both`.
+priv fn with_moons(base: [Outcome; 13], moons: [Outcome; 13], both: bool) -> [Outcome; 13] {
+    let out = base
+    for row in 0..13u64 {
+        out[row].my_moon = moons[row].my_moon
+        if both { out[row].other_moon = moons[row].other_moon }
+    }
+    out
+}
+
+/// One position from deal `deal_no` with the net in every seat: the first choice after a random number of cards. None if
+/// there is no choice after that. The ways: 0 the net alone; then, with `worlds` hands, 1 today's labels, 2 my moon from
+/// hands played to the end, 3 both moons, 4 both moons from a fifth of the hands, 5 everything; then, with five times as
+/// many, 6 today's, 7 both moons, 8 everything. `judges` more hands say what each chosen card is worth.
+pub fn label_choices(net: Net, seed: u64, deal_no: u64, worlds: u64, judges: u64) -> Option<Choices> {
+    let rng = cards.rng.Xoshiro256.from_stream(seed, deal_no)
+    let game = cards.hearts.HeartsState.single_hand(cards.deal.Deal4.random_fast(mut rng), cards.hearts.HeartsRules.standard())
+    let at: u64 = 4 + rng.below_u64(48)
+    let played: u64 = 0
+    while game.phase == .Playing {
+        let legal = game.legal_moves()
+        let next = legal.lowest() ?? cards.core.TWO_OF_CLUBS
+        if legal.len() >= 2 {
+            let view = game.observation(game.current_seat())
+            if played >= at {
+                let rows = legal.len().to_u64()
+                let few = look_both(net, view, legal, worlds, mut rng)
+                let many = look_both(net, view, legal, 5 * worlds, mut rng)
+                let row: [u64; 9] = [
+                    best_row(net.outcomes(cards.data.net_input(view, legal), legal), rows),
+                    best_row(few.stopped, rows),
+                    best_row(with_moons(few.stopped, few.ended, false), rows),
+                    best_row(with_moons(few.stopped, few.ended, true), rows),
+                    best_row(with_moons(few.stopped, few.fifth, true), rows),
+                    best_row(few.ended, rows),
+                    best_row(many.stopped, rows),
+                    best_row(with_moons(many.stopped, many.ended, true), rows),
+                    best_row(many.ended, rows),
+                ]
+                let worth = judge(net, view, legal, row, judges, mut rng)
+                let out = Choices { played, legal: rows, card: [0; 9], worth: [0.0; 9] }
+                for w in 0..CHOICE_WAYS {
+                    out.card[w] = card_at(legal, row[w]).index().to_u64()
+                    out.worth[w] = worth[row[w]]
+                }
+                return .Some(out)
+            }
+            next = net.choose(view, legal)
+        }
+        game.apply_play_legal(next)
+        played += 1
+    }
+    .None
+}
+
+/// What the rows in `wanted` are worth, by `judges` fresh hands played to the end. All 0 if they are all one row.
+priv fn judge(net: Net, view: cards.hearts.HeartsView, legal: cards.core.CardSet, wanted: [u64; 9], judges: u64, mut rng: cards.rng.Xoshiro256) -> [f64; 13] {
+    let sum: [f64; 13] = [0.0; 13]
+    let ask: [bool; 13] = [false; 13]
+    let same = true
+    for r in wanted {
+        ask[r] = true
+        if r != wanted[0] { same = false }
+    }
+    if same { return sum }
+    let space = view.undetermined_space()
+    let count = space.count_u64()
+    let every = count <= judges
+    let n = if every { count } else { judges }
+    for id in 0..n {
+        let hands = if every { space.unrank_u64_unchecked(id) } else {
+            let (h, _) = space.sample(mut rng)
+            h
+        }
+        let world = view.world(hands, mut rng)
+        for row in 0..legal.len().to_u64() {
+            if !ask[row] { continue }
+            let game = world.clone()
+            game.apply_play_legal(card_at(legal, row))
+            sum[row] += to_the_end(net, game, view.seat).edge()
+        }
+    }
+    for row in 0..13u64 { sum[row] = sum[row] / n.to_f64() }
+    sum
+}

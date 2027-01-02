@@ -532,8 +532,36 @@ priv fn run_data(
     0
 }
 
+/// Trial: labels NET DEALS SEED WORLDS JUDGES. A line for each position: cards played, legal cards, nine cards, nine worths.
+priv fn run_labels(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let nums: Vec<u64> = []
+    for i in 2..6u64 {
+        nums.push(std.num.parse_u64(args[i]) catch {
+            std.Malformed { .. } => return 2
+            std.Overflow { .. } => return 2
+        })
+    }
+    let nets = load_nets([args[1].clone()]) ?? return 1
+    let seed = nums[1]
+    let worlds = nums[2]
+    let judges = nums[3]
+    let jobs: Vec<u64> = []
+    for d in 0..nums[0] { jobs.push(d) }
+    let found = std.tasks.par_map(jobs, { d => cards.net.label_choices(nets[0], seed, d, worlds, judges) })
+    for f in found {
+        if f is .Some(c) {
+            let line = "row ${c.played} ${c.legal}"
+            for w in 0..cards.net.CHOICE_WAYS { line = "${line} ${c.card[w]}" }
+            for w in 0..cards.net.CHOICE_WAYS { line = "${line} ${c.worth[w]}" }
+            std.sys.Stdio.write_out("${line}\n")?
+        }
+    }
+    0
+}
+
 priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() == 6 && args[0] == "labels" { return run_labels(args)? }
     let opts = parse_args(args) catch {
         CliError { msg } => {
             std.sys.Stdio.eprintln("cards: $msg")

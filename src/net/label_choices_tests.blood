@@ -1,0 +1,35 @@
+namespace cards.net
+
+test "label choices: the stopped hands are today's labels" {
+    let net = test_net(window())?
+    let seen: u64 = 0
+    for st in choices_from(2, 6, 11) {
+        let view = st.observation(st.current_seat())
+        let legal = st.legal_moves()
+        let real = net.look_ahead(view, legal, 10, mut cards.rng.Xoshiro256.from_seed(seen))
+        let mine = look_both(net, view, legal, 10, mut cards.rng.Xoshiro256.from_seed(seen))
+        for row in 0..13u64 { assert same(mine.stopped[row], real[row]) }
+        seen += 1
+    }
+    assert seen > 50
+}
+
+test "label choices: a hand played to the end is worth its score" {
+    let net = test_net(window())?
+    let (seen, moons) = (0u64, 0u64)
+    for st in choices_from(1, 60, 12) {
+        let me = st.current_seat()
+        let start = st.clone()
+        start.apply_play_legal(st.legal_moves().highest() ?? continue)
+        let end = start.clone()
+        while end.phase == .Playing {
+            end.apply_play_legal(net.choose(end.observation(end.current_seat()), end.legal_moves()))
+        }
+        let got = to_the_end(net, start, me)
+        assert close(got.edge(), true_edge(end, me.index()), 1e-9)
+        if got.my_moon + got.other_moon > 0.5 { moons += 1 }
+        seen += 1
+    }
+    assert seen > 500
+    assert moons > 0
+}
