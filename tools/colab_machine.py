@@ -22,6 +22,7 @@ SIGNALS = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.
 REFUSALS = "Allocation refused|Backend rejected"      # `new` got an answer, and it was no
 LATE = 300                      # seconds after any other failed `new` in which its machine may still come
 ALARM = "MACHINE-MAY-BE-RUNNING.txt"
+PREFIXES = ("labels-", "nets-")     # how the names of the commands' machines start
 QUIET, TRYING = 180, 3600       # seconds of trying to stop a machine: before the alarm, and in all
 LIMITS = {"new": 1200, "upload": 900, "download": 900}      # seconds for one colab command; 120 for the others
 
@@ -72,7 +73,10 @@ def check_folder(out, settings, files, makes):
     if any(out.glob(files)):
         kept = out / "settings.json"
         before = json.loads(kept.read_text()) if kept.exists() else {}
-        changed = [f"{k} was {before.get(k, 'not recorded')} and is now {v}" for k, v in settings.items() if before.get(k) != v]
+        changed = [f"{k} was {before.get(k, 'not recorded')} and is now {settings.get(k, 'not used')}"
+                   for k in {**settings, **before} if before.get(k) != settings.get(k)]
+        if len(changed) > 5:
+            changed[5:] = [f"and {len(changed) - 5} more"]
         if changed:
             sys.exit(f"{out} has {makes}s made with other settings: {'; '.join(changed)}. Use another folder, or the same settings.")
 
@@ -185,7 +189,10 @@ class Machine:
                 if ok:
                     return say(f"got one: {self.name}, {self.endpoint or 'but the list of machines failed'}")
                 times, previous = times + 1, last.get(kind)
-                last[kind] = why = "".join(said.splitlines()[-1:]).split(". ")[0][:100]
+                why = "".join(said.splitlines()[-1:]).split(". ")[0][:100]
+                if len(self.job.kinds) > 1:
+                    why = f"{' '.join(kind.options)}: {why}"
+                last[kind] = why
                 if why != previous or times % 10 == 0:
                     say(f"refused {times} time{'s' * (times > 1)}, last: {why}")
             if time.monotonic() > until:
@@ -247,10 +254,13 @@ class Machine:
         if left:
             self.alarm(left)
             return False
-        # An earlier alarm can be about any machine of these kinds without a name, or with one of our names.
-        kinds = [kind.hardware for kind in self.job.kinds]
-        if not any(hardware in kinds and (name == "?" or name.startswith(self.job.prefix)) for name, hardware in machines.values()):
-            (self.out / ALARM).unlink(missing_ok=True)
+        # An earlier alarm stays while a machine it may be about is listed: one with no name of a kind we rent, one with a name
+        # like ours, or one it names, which may be of a kind that only the earlier run asked for.
+        alarm, kinds = self.out / ALARM, [kind.hardware for kind in self.job.kinds]
+        text = alarm.read_text() if alarm.exists() else ""
+        if not any(name.startswith(PREFIXES) or name == "?" and hardware in kinds or endpoint in text
+                   for endpoint, (name, hardware) in machines.items()):
+            alarm.unlink(missing_ok=True)
         say("stopped: the account's list has no machine of ours from this run")
         return True
 
@@ -316,7 +326,7 @@ def on_machines(a, job, todo, work):
     if before is None:
         sys.exit("FAILED: the colab command can't list the account's machines. Is it signed in?")
     for endpoint, (name, _) in before.items():
-        if name.startswith(job.prefix):
+        if name.startswith(PREFIXES):
             say(f"WARNING: {name}, {endpoint}, is from an earlier run, or from one that's still going. "
                 f"If nothing is using it, stop it with: {a.colab} stop -s {name}")
     lost = in_vain = 0

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""A stand-in for Google's `colab`, for test_label_on_colab.py. Its machine is a folder, and $FAKE_COLAB/machine
-links to it. Each machine gets a new one, so that what a dead one was still doing can't reach the next.
+"""A stand-in for Google's `colab`, for the tests of label_on_colab.py and train_on_colab.py. Its machine is a folder, and
+$FAKE_COLAB/machine links to it. Each machine gets a new one, so that what a dead one was still doing can't reach the next.
 
 It answers as the real one does: a lost connection or an error on the machine is exit code 1, and a machine is listed by
 name only while the tool remembers it. $FAKE_COLAB/plan.json says what goes wrong: {"new 1": "refuse"} refuses the first
 `new`, and {"others": {LINE: 3}} has LINE in the account's list from the third `sessions` on, until its endpoint is stopped.
 Every call is a line in $FAKE_COLAB/calls.
 
-On the machine, the same file is also curl, apt-get, sha256sum, blood and the labeller, by the name it's called with.
-Each of them adds its command line to $FAKE_COLAB/ran. $FAKE_CARDS is a real labeller to use in place of that one.
+On the machine, the same file is also curl, apt-get, sha256sum, blood, the labeller, nvidia-smi, free, a short sleep and the
+trainer (which fake_python3 hands over), by the name it's called with. Each of them adds its command line to $FAKE_COLAB/ran.
+$FAKE_CARDS is a real labeller to use in place of that one.
 """
+import gzip
 import json
 import os
 import pathlib
@@ -52,6 +54,27 @@ def on_the_machine():
             numbers = {k: int(option("--" + k)) for k in ("worlds", "seed", "first-deal", "trials")}
             said = {"kind": kind, "net": net, "commit": commit, **numbers}
             pathlib.Path(f"{option('--out')}.{kind}.safetensors").write_text(json.dumps(said))
+    elif ME == "sleep":
+        time.sleep(.05)
+    elif ME == "trainer":
+        train()
+
+
+def train():
+    """Write down what the net would have been trained on. It runs in the checkout, and takes only options that the trainer
+    there has."""
+    code = pathlib.Path("trainer/train.py").read_text()
+    for name in [arg for arg in ARGS if arg.startswith("--")]:
+        if f'"{name}"' not in code:
+            sys.exit(f"train.py: error: unrecognized arguments: {name}")
+    time.sleep(PLAN.get("seconds", 0))
+    folder, out = map(pathlib.Path, ARGS[3:5])
+    if out.name.removesuffix(".new") == PLAN.get("trainer fails at"):
+        sys.exit("train.py: no")
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    said = {name: option("--" + name) for name in ("net", "width", "deals", "steps", "device", "seed")}
+    init = pathlib.Path(option("--init")).read_text() if "--init" in ARGS else None
+    out.write_text(json.dumps({**said, "init": init, "commit": commit, "data": {f.name: f.read_text() for f in folder.iterdir()}}))
 
 
 def die():
@@ -61,12 +84,17 @@ def die():
     SESSION.unlink()
 
 
+def hardware():
+    return (HOME / "hardware").read_text()
+
+
 def rent(name):
     folder = HOME / f"machine{time.monotonic_ns()}"
     (folder / "fakes").mkdir(parents=True)
     MACHINE.symlink_to(folder)
-    for fake in ("curl", "apt-get", "sha256sum", "blood", "cards"):
+    for fake in ("curl", "apt-get", "sha256sum", "blood", "cards", "nvidia-smi", "free", "sleep", "trainer"):
         (MACHINE / "fakes" / fake).symlink_to(os.path.realpath(__file__))
+    (MACHINE / "fakes/python3").symlink_to(pathlib.Path(__file__).resolve().parent / "fake_python3")
     SESSION.write_text(name)
 
 
@@ -91,22 +119,26 @@ def tool():
     if wrong == "fail":
         sys.exit("RuntimeError: Connection was lost.")
     if command == "sessions":
-        lines = [f"[{session}] m-s-fake | Hardware: V5E1"] if session else []
+        lines = [f"[{session}] m-s-fake | Hardware: {hardware()}"] if session else []
         lines += others(count)
-        print("\n".join(f"{line} | Shape: Standard | Variant: TPU" for line in lines)
+        print("\n".join(f"{line} | Shape: Standard | Variant: ?" for line in lines)
               or "[colab] No active sessions found on server.")
     elif command == "new":
+        asked = option("--gpu" if "--gpu" in ARGS else "--tpu").upper()
+        if asked not in (["T4", "L4", "G4", "H100", "A100"] if "--gpu" in ARGS else ["V5E1", "V6E1"]):
+            sys.exit(f"Invalid value: unsupported value {asked!r}.")
         print(f"[colab] Creating session '{option('-s')}'...", flush=True)
         if wrong == "refuse":
             sys.exit("[colab] Allocation refused (precondition failed). This can mean too many active sessions.")
         if wrong in ("502", "503", "504"):
-            sys.exit(f"[colab] Backend returned HTTP {wrong} while allocating V5E1. If this is a new account, open Colab once.")
+            sys.exit(f"[colab] Backend returned HTTP {wrong} while allocating {asked}. If this is a new account, open Colab once.")
         if wrong == "no answer":
-            sys.exit("[colab] Allocation request for V5E1 timed out.")
+            sys.exit(f"[colab] Allocation request for {asked} timed out.")
+        (HOME / "hardware").write_text(asked)
         rent("?")
         time.sleep(PLAN.get("new seconds", 0))
         if wrong == "lose":
-            sys.exit("[colab] Allocation request for V5E1 timed out.")
+            sys.exit(f"[colab] Allocation request for {asked} timed out.")
         SESSION.write_text(option("-s"))
     elif command == "stop" and wrong == "ignore":
         print("[colab] Session terminated.")
@@ -129,7 +161,14 @@ def tool():
         (MACHINE / "silent").touch()
         sys.exit("RuntimeError: Connection was lost.")
     elif command == "upload":
-        shutil.copy(ARGS[-2], here(ARGS[-1]))
+        if wrong == "slow":
+            time.sleep(PLAN.get("slow seconds", 30))
+        content = pathlib.Path(ARGS[-2]).read_bytes()
+        if wrong == "damage":
+            content = bytes([content[0] ^ 1]) + content[1:]
+        elif wrong == "swap":
+            content = gzip.compress(b"something else")
+        pathlib.Path(here(ARGS[-1])).write_bytes(content)
     elif command == "download":
         content = pathlib.Path(here(ARGS[-2])).read_bytes()
         if wrong == "damage":
@@ -139,7 +178,7 @@ def tool():
             content = pathlib.Path(here(other)).read_bytes()
         pathlib.Path(ARGS[-1]).write_bytes(content)
     elif command == "exec":
-        env = {**os.environ, "PATH": f"{MACHINE.resolve()}/fakes:{os.environ['PATH']}"}
+        env = {**os.environ, "REAL_PYTHON": sys.executable, "PATH": f"{MACHINE.resolve()}/fakes:{os.environ['PATH']}"}
         p = subprocess.run([sys.executable, "-c", here(pathlib.Path(option("-f")).read_text())], env=env, cwd=MACHINE,
                            stdin=subprocess.DEVNULL)
         sys.exit("RuntimeError: Connection was lost." if wrong == "lose" else bool(p.returncode))
