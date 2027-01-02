@@ -13,10 +13,11 @@ import time
 
 import pytest
 
+from train_on_colab import GPUS
 from test_label_on_colab import TOOLS, Seat, watched
 
 NETS = ["w40-s1", "w40-s2", "w100-s1", "w100-s2"]
-HIGH, L4, G4, A100 = [["--gpu", "T4", "--high-mem"], ["--gpu", "L4"], ["--gpu", "G4"], ["--gpu", "A100"]]
+HIGH, L4, G4 = [["--gpu", "T4", "--high-mem"], ["--gpu", "L4"], ["--gpu", "G4"]]
 
 
 class NetSeat(Seat):
@@ -56,7 +57,8 @@ class NetSeat(Seat):
                 "net": "window12x2", "width": "512", "deals": {"w40": "480000", "w100": "544000"}[folder], "steps": "37200",
                 "device": "cuda", "seed": seed, "init": init, "commit": commit, "data": data}
         return {f.name for f in self.out.iterdir()} - {"MACHINE-MAY-BE-RUNNING.txt"} \
-            == {"settings.json", *(f"{name}.safetensors" for name in names)}
+            == {"settings.json", *(f"{name}.{kind}" for name in names for kind in ("safetensors", "log"))} \
+            and all((self.out / f"{name}.log").read_text() == f"TEST {name}.new\n" for name in names)
 
 
 @pytest.fixture
@@ -73,6 +75,14 @@ def until(p, true):
 def asked(seat):
     """The options of each request for a machine."""
     return [call[3:] for call in seat.calls("new")]
+
+
+def test_what_each_gpu_is_asked_for_by_and_called():
+    """A wrong name here would mean that a machine of ours with no name is never recognised."""
+    assert {name: tuple(kind) for name, kind in GPUS.items()} == {
+        "T4": (("--gpu", "T4"), "T4"), "T4+": (("--gpu", "T4", "--high-mem"), "T4"), "L4": (("--gpu", "L4"), "L4"),
+        "G4": (("--gpu", "G4"), "G4"), "A100": (("--gpu", "A100"), "A100"),
+        "A100+": (("--gpu", "A100", "--high-mem"), "A100"), "H100": (("--gpu", "H100"), "H100")}
 
 
 def test_a_whole_run_and_then_the_same_again(seat):
@@ -172,9 +182,9 @@ def test_a_net_that_never_comes_right(seat):
 def test_refused_kinds_are_tried_in_turn(seat):
     seat.plan(**{f"new_{i}": "refuse" for i in range(1, 7)})
     code, said = seat.run()
-    assert code == 0 and seat.whole() and asked(seat) == [HIGH, L4, G4, A100, HIGH, L4, G4]
+    assert code == 0 and seat.whole() and asked(seat) == [HIGH, L4, G4, HIGH, L4, G4, HIGH]
     lines = [line.split(" ", 1)[1] for line in said.splitlines() if " refused " in line]
-    assert len(lines) == 4 and lines[1] == "refused 2 times, last: --gpu L4: [colab] Allocation refused (precondition failed)"
+    assert len(lines) == 3 and lines[1] == "refused 2 times, last: --gpu L4: [colab] Allocation refused (precondition failed)"
 
 
 def test_other_kinds_can_be_named(seat):
@@ -205,7 +215,7 @@ def test_a_refused_request_grants_a_machine_all_the_same(seat, hardware, since):
 
 @pytest.mark.parametrize("hardware", ["T4", "L4", "G4"])
 def test_it_comes_while_a_machine_trains(seat, hardware):
-    """An A100 was granted by then."""
+    """A machine of another kind was granted by then."""
     seat.plan(**REFUSED, others={stray(hardware): 10}, seconds=.3)
     code, said = seat.run("--only-us", setup="t.LATE = 9")
     assert code == 0 and seat.whole() and seat.stops("m-s-stray") == 1

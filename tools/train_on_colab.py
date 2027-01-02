@@ -3,7 +3,7 @@
     python3 tools/train_on_colab.py OUT --data FOLDER BELOW [--data FOLDER BELOW ...] [--seeds 1 2] [--init NET] ...
 
 It makes one net for each folder and seed, and calls it after both: --data labels/w40 480000 --seeds 1 2 makes w40-s1 and
-w40-s2. BELOW is the trainer's --deals: it trains only on deals NUMBERED below it. It isn't how many deals to use. For 160,000
+w40-s2. What the trainer printed, with the net's scores at the end, is in w40-s1.log. BELOW is the trainer's --deals: it trains only on deals NUMBERED below it. It isn't how many deals to use. For 160,000
 deals that start at number 320000, it's 480000.
 
 It rents a machine, sends the data, trains the nets one after another, downloads each into OUT as it's finished, and stops the
@@ -70,7 +70,7 @@ while read -r set seed deals name; do
     sha256sum -c --quiet $set.sums
   fi
   echo "training $name on $(wc -l < $set.sums) whole files"
-  (cd bc && python3 -u -m trainer.train ../$set ../nets/$name.new --net {net} --width {width} --deals $deals --steps {steps} --device cuda --seed $seed {init} < /dev/null)
+  (cd bc && python3 -u -m trainer.train ../$set ../nets/$name.new --net {net} --width {width} --deals $deals --steps {steps} --device cuda --seed $seed {init} < /dev/null) 2>&1 | tee nets/$name.log
   mv nets/$name.new nets/$name.safetensors
   sha256sum nets/$name.safetensors > nets/$name.new
   mv nets/$name.new nets/$name.sum
@@ -85,7 +85,7 @@ def text(path):
     return open(path).read() if os.path.exists(path) else ""
 ended = text("/content/exit").strip()     # before the nets, so that none can be finished in between and missed
 print("STATUS " + json.dumps({
-    "done": {os.path.basename(p)[:-4]: text(p).split()[0] for p in glob.glob("/content/nets/*.sum")},
+    "done": {os.path.basename(p)[:-4]: [text(p).split()[0], text(p[:-4] + ".log")] for p in glob.glob("/content/nets/*.sum")},
     "log": text("/content/work.log"), "exit": ended}))
 """
 
@@ -108,9 +108,9 @@ def arguments():
     p.add_argument("--net", default="window12x2", choices=["plain", "window12x2"], help="default: window12x2")
     p.add_argument("--width", type=int, default=512, help="default: 512")
     p.add_argument("--steps", type=int, default=37200, help="default: 37200")
-    p.add_argument("--gpus", nargs="+", default=["T4+", "L4", "G4", "A100"], choices=list(GPUS), metavar="GPU",
+    p.add_argument("--gpus", nargs="+", default=["T4+", "L4", "G4"], choices=list(GPUS), metavar="GPU",
                    help=f"what to ask for, in turn, until one is granted: {', '.join(GPUS)}. + is one with more memory "
-                   "(default: T4+ L4 G4 A100)")
+                   "(default: T4+ L4 G4; nobody has checked what an A100 or H100 costs)")
     p.add_argument("--commit", default="HEAD", help="the blood-cards commit to train with (default: this checkout's)")
     add_arguments(p, "GPU machine", hours=4)
     a = p.parse_args()
@@ -165,8 +165,10 @@ def uploads(machine, a, todo, zipped):
         say(f"{a.data[i][0].name} is uploaded, in {time.monotonic() - began:.0f} seconds")
 
 
-def fetch(machine, net, digest, out):
-    """Download a net. It gets its real name once it's whole. Gives its sha256, or nothing if it has to be fetched again."""
+def fetch(machine, net, made, out):
+    """Download a net. It gets its real name once it's whole, and what the trainer printed is kept beside it. Gives its
+    sha256, or nothing if it has to be fetched again."""
+    digest, log = made
     new = out / f"{net.name}.part"
     ok, said = machine.run("download", "-s", machine.name, f"/content/nets/{net.name}.safetensors", str(new))
     if not ok:
@@ -175,6 +177,7 @@ def fetch(machine, net, digest, out):
     if sha256(new) != digest:
         say(f"{net.name} was damaged on the way: its sha256 is wrong")
         return ""
+    (out / f"{net.name}.log").write_text(log)
     new.replace(out / f"{net.name}.safetensors")
     return "sha256 " + digest
 
@@ -192,7 +195,7 @@ def train_all(a, settings, todo, zipped):
         if a.init:
             machine.insist("upload", str(a.init), "/content/net.safetensors")
         machine.execute(START.format(work=text))
-        collect(machine, todo, LOOK, lambda net, digest: fetch(machine, net, digest, a.out), uploads(machine, a, todo, zipped))
+        collect(machine, todo, LOOK, lambda net, made: fetch(machine, net, made, a.out), uploads(machine, a, todo, zipped))
     return on_machines(a, Job("nets-", "GPU machine", [GPUS[name] for name in a.gpus], "net"), todo, work)
 
 

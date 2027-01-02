@@ -74,11 +74,14 @@ def train():
     commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     said = {name: option("--" + name) for name in ("net", "width", "deals", "steps", "device", "seed")}
     init = pathlib.Path(option("--init")).read_text() if "--init" in ARGS else None
+    print(f"TEST {out.name}", flush=True)
     out.write_text(json.dumps({**said, "init": init, "commit": commit, "data": {f.name: f.read_text() for f in folder.iterdir()}}))
 
 
 def die():
+    """The machine is gone, and so is everything it was running."""
     folder = MACHINE.resolve()
+    subprocess.run(["pkill", "-KILL", "-f", f"{folder}/"])
     MACHINE.unlink()
     shutil.rmtree(folder, ignore_errors=True)
     SESSION.unlink()
